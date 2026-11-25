@@ -173,6 +173,13 @@ class AI4RAGExperiment:
         self.known_observations: list[dict] | None = kwargs.pop("known_observations", None)
         self.inference_max_threads: int = kwargs.pop("inference_max_threads", 10)
         self.kg_extraction_config: dict[str, Any] | None = kwargs.pop("kg_extraction_config", None)
+        self.kg_max_concurrent: int | None = kwargs.pop("kg_max_concurrent", None)
+        if self.kg_max_concurrent is not None and (
+            isinstance(self.kg_max_concurrent, bool)
+            or not isinstance(self.kg_max_concurrent, int)
+            or self.kg_max_concurrent < 1
+        ):
+            raise ValueError("kg_max_concurrent must be a positive integer or None.")
         graph_retrieval_config = kwargs.pop("graph_retrieval_config", None)
         if graph_retrieval_config is None:
             self.graph_retrieval_config: Neo4jGraphRetrievalConfig | None = (
@@ -546,7 +553,18 @@ class AI4RAGExperiment:
         collection_name = vector_store.collection_name
 
         with vector_store:
-            self._ensure_index(vector_store, chunking_params, embedding_model_id=embedding_model.model_id)
+            self._ensure_index(
+                vector_store,
+                chunking_params,
+                embedding_model_id=embedding_model.model_id,
+                search_mode=search_mode,
+            )
+
+            # Record the built index so a later failure does not force a rebuild.
+            self.results.register_collection(
+                indexing_params=indexing_params,
+                collection_name=collection_name,
+            )
 
             logger.info("Using retriever with parameters: %s", retrieval_params)
 
@@ -929,7 +947,11 @@ class AI4RAGExperiment:
         return result
 
     def _ensure_index(
-        self, vector_store: BaseVectorStore, chunking_params: RAGChunkingParamsType, embedding_model_id: str
+        self,
+        vector_store: BaseVectorStore,
+        chunking_params: RAGChunkingParamsType,
+        embedding_model_id: str,
+        search_mode: str,
     ) -> None:
         """Populate the open store unless the experiment already recorded its collection."""
         collection_name = vector_store.collection_name
@@ -965,8 +987,13 @@ class AI4RAGExperiment:
             step=ExperimentStep.EMBEDDING,
         )
 
+        add_documents_kwargs = (
+            {"kg_max_concurrent": self.kg_max_concurrent}
+            if search_mode == "graph" and self.kg_max_concurrent is not None
+            else {}
+        )
         try:
-            vector_store.add_documents(chunked_documents)
+            vector_store.add_documents(chunked_documents, **add_documents_kwargs)
         except Exception as exc:
             raise IndexingError(exc, collection_name, embedding_model_id) from exc
 
