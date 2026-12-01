@@ -347,34 +347,12 @@ def _validate_kg_extraction_config(  # pylint: disable=too-many-branches,too-man
 class _EmbedderAdapter(_NeoEmbedder):  # type: ignore[misc]
     """Wraps :class:`BaseEmbeddingModel` to satisfy ``neo4j_graphrag``'s embedder interface."""
 
-    def __init__(self, model: BaseEmbeddingModel, cached_embeddings: Mapping[str, list[float]] | None = None) -> None:
+    def __init__(self, model: BaseEmbeddingModel) -> None:
         super().__init__()
         self._model = model
-        self._cached_embeddings = cached_embeddings or {}
-        self._model_calls = 0
-        self._cache_hits = 0
-        self._elapsed_seconds = 0.0
-        self._metrics_lock = Lock()
 
     def embed_query(self, text: str) -> list[float]:
-        cached = self._cached_embeddings.get(text)
-        if cached is not None:
-            with self._metrics_lock:
-                self._cache_hits += 1
-            return cached
-
-        started_at = perf_counter()
-        result = self._model.embed_query(text)
-        with self._metrics_lock:
-            self._model_calls += 1
-            self._elapsed_seconds += perf_counter() - started_at
-        return result
-
-    @property
-    def metrics(self) -> tuple[int, int, float]:
-        """Return model calls, cache hits, and cumulative model-call duration."""
-        with self._metrics_lock:
-            return self._model_calls, self._cache_hits, self._elapsed_seconds
+        return self._model.embed_query(text)
 
 
 def _kg_response_message(response: Any) -> Any:
@@ -748,8 +726,8 @@ class _CanonicalKGWriter:
         # the links need no other input than the freshly merged node.
         tx.run(
             "UNWIND $rows AS row "
-            "CALL apoc.merge.node(row.labels, {ai4rag_entity_key: row.key}, {}) YIELD node "
-            "SET node += row.properties, node.ai4rag_entity_key = row.key "
+            f"CALL apoc.merge.node(row.labels, {{{_SCHEMA.ENTITY_KEY}: row.key}}, {{}}) YIELD node "
+            f"SET node += row.properties, node.{_SCHEMA.ENTITY_KEY} = row.key "
             "SET node.ai4rag_kg_collections = CASE "
             "WHEN $col IN COALESCE(node.ai4rag_kg_collections, []) THEN node.ai4rag_kg_collections "
             "ELSE COALESCE(node.ai4rag_kg_collections, []) + $col END "
@@ -772,8 +750,8 @@ class _CanonicalKGWriter:
     def _write_relationship_batch_tx(tx: neo4j.Transaction, rows: list[dict[str, Any]], collection_name: str) -> None:
         tx.run(
             "UNWIND $rows AS row "
-            "MATCH (start:__Entity__ {ai4rag_entity_key: row.start_key}) "
-            "WITH start, row MATCH (end:__Entity__ {ai4rag_entity_key: row.end_key}) "
+            f"MATCH (start:__Entity__ {{{_SCHEMA.ENTITY_KEY}: row.start_key}}) "
+            f"WITH start, row MATCH (end:__Entity__ {{{_SCHEMA.ENTITY_KEY}: row.end_key}}) "
             "CALL apoc.merge.relationship(start, row.type, {}, row.properties, end, row.properties) YIELD rel "
             "SET rel.ai4rag_kg_collections = CASE "
             "WHEN $col IN COALESCE(rel.ai4rag_kg_collections, []) THEN rel.ai4rag_kg_collections "
@@ -894,23 +872,22 @@ def _validate_neo4j_search_params(
     )
     # pylint: enable=duplicate-code
 
-    if search_mode == "graph":
-        graph_hops = kwargs.get("graph_hops", 0)
-        entity_neighbor_limit = kwargs.get("entity_neighbor_limit", 5)
-        entity_pivot_limit = kwargs.get("entity_pivot_limit", 3)
-        entity_relationship_hops = kwargs.get("entity_relationship_hops", 1)
-        relationship_neighbor_limit = kwargs.get("relationship_neighbor_limit", 5)
-        if not isinstance(graph_hops, int) or graph_hops != 0:
-            raise ValueError(
-                "graph_hops must be 0 because Neo4j graph search expands only through extracted KG entities, "
-                f"got {graph_hops!r}."
-            )
-        if not isinstance(entity_neighbor_limit, int) or entity_neighbor_limit < 0:
-            raise ValueError(f"entity_neighbor_limit must be a non-negative integer, got {entity_neighbor_limit!r}.")
-        for name, value in {
-            "entity_pivot_limit": entity_pivot_limit,
-            "entity_relationship_hops": entity_relationship_hops,
-            "relationship_neighbor_limit": relationship_neighbor_limit,
-        }.items():
-            if not isinstance(value, int) or value < 0:
-                raise ValueError(f"{name} must be a non-negative integer, got {value!r}.")
+    graph_hops = kwargs.get("graph_hops", 0)
+    entity_neighbor_limit = kwargs.get("entity_neighbor_limit", 5)
+    entity_pivot_limit = kwargs.get("entity_pivot_limit", 3)
+    entity_relationship_hops = kwargs.get("entity_relationship_hops", 1)
+    relationship_neighbor_limit = kwargs.get("relationship_neighbor_limit", 5)
+    if not isinstance(graph_hops, int) or graph_hops != 0:
+        raise ValueError(
+            "graph_hops must be 0 because Neo4j graph search expands only through extracted KG entities, "
+            f"got {graph_hops!r}."
+        )
+    if not isinstance(entity_neighbor_limit, int) or entity_neighbor_limit < 0:
+        raise ValueError(f"entity_neighbor_limit must be a non-negative integer, got {entity_neighbor_limit!r}.")
+    for name, value in {
+        "entity_pivot_limit": entity_pivot_limit,
+        "entity_relationship_hops": entity_relationship_hops,
+        "relationship_neighbor_limit": relationship_neighbor_limit,
+    }.items():
+        if not isinstance(value, int) or value < 0:
+            raise ValueError(f"{name} must be a non-negative integer, got {value!r}.")

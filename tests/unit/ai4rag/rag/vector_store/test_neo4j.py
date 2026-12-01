@@ -183,14 +183,10 @@ def test_llm_adapter_repairs_a_valid_json_object_with_a_short_preamble():
     assert model.chat.call_count == 1
 
 
-def test_kg_embedder_reuses_canonical_embedding(mock_embedding):
-    adapter = _EmbedderAdapter(mock_embedding, {"canonical chunk": [0.9, 0.8]})
+def test_kg_embedder_delegates_to_model(mock_embedding):
+    adapter = _EmbedderAdapter(mock_embedding)
 
-    assert adapter.embed_query("canonical chunk") == [0.9, 0.8]
     assert adapter.embed_query("entity name") == [0.1] * 128
-    model_calls, cache_hits, elapsed_seconds = adapter.metrics
-    assert (model_calls, cache_hits) == (1, 1)
-    assert elapsed_seconds >= 0
 
 
 # ---------------------------------------------------------------------------

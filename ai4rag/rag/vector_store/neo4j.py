@@ -277,7 +277,7 @@ class Neo4jGraphStore(BaseVectorStore):
                 ).consume()
                 session.run(
                     "CREATE CONSTRAINT ai4rag_entity_identity IF NOT EXISTS "
-                    "FOR (e:__Entity__) REQUIRE e.ai4rag_entity_key IS UNIQUE"
+                    f"FOR (e:__Entity__) REQUIRE e.{_SCHEMA.ENTITY_KEY} IS UNIQUE"
                 ).consume()
             self._canonical_schema_ready = True
             logger.info(
@@ -934,22 +934,9 @@ class Neo4jGraphStore(BaseVectorStore):
 
     def _search_vector_route(self, query_vector: list[float], k: int) -> list[tuple[AI4RAGChunk, float]]:
         """Return raw semantic chunk evidence without graph expansion."""
-        return self._search_vector_index(
-            query_vector=query_vector,
-            k=k,
-            index_name=_collection_vector_index_name(self._collection_name),
-            text_property=_SCHEMA.TEXT,
-            route="vector",
-        )
+        return self._search_vector_index(query_vector=query_vector, k=k)
 
-    def _search_vector_index(
-        self,
-        query_vector: list[float],
-        k: int,
-        index_name: str,
-        text_property: str,
-        route: str,
-    ) -> list[tuple[AI4RAGChunk, float]]:
+    def _search_vector_index(self, query_vector: list[float], k: int) -> list[tuple[AI4RAGChunk, float]]:
         """Run a Neo4j GraphRAG vector retriever and normalize its evidence."""
 
         def _format(record) -> RetrieverResultItem:
@@ -969,16 +956,16 @@ class Neo4jGraphStore(BaseVectorStore):
             if document_id is not None:
                 metadata.setdefault("document_id", document_id)
             return RetrieverResultItem(
-                content=node.get(text_property) or "",
+                content=node.get(_SCHEMA.TEXT) or "",
                 metadata={
                     "score": float(record.get("score", 0.0)),
-                    "_meta": {**metadata, "route": route},
+                    "_meta": {**metadata, "route": "vector"},
                 },
             )
 
         retriever = VectorRetriever(
             driver=self._driver,
-            index_name=index_name,
+            index_name=_collection_vector_index_name(self._collection_name),
             embedder=_EmbedderAdapter(self.embedding_model),
             result_formatter=_format,
             neo4j_database=self._config.database,
