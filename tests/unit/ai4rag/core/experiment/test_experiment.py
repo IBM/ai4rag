@@ -116,15 +116,6 @@ class TestEvaluatorType:
 
 
 class TestRAGTemplateSelection:
-    def test_kg_concurrency_is_configurable_for_graph_indexing(self):
-        experiment = _build_experiment(kg_max_concurrent=3)
-
-        assert experiment.kg_max_concurrent == 3
-
-    def test_kg_concurrency_rejects_non_positive_values(self):
-        with pytest.raises(ValueError, match="kg_max_concurrent"):
-            _build_experiment(kg_max_concurrent=0)
-
     def test_vector_backend_does_not_initialize_graph_retrieval_configuration(self):
         assert _build_experiment().graph_retrieval_config is None
 
@@ -189,6 +180,58 @@ class TestGraphCollectionReuse:
             "model_id": "kg-extractor",
             "model_params": {"temperature": 0.2, "max_completion_tokens": 1024},
             "extraction_config": experiment.kg_extraction_config,
+        }
+
+    def test_reuse_key_excludes_execution_only_kg_settings(self):
+        """Concurrency and retry knobs must not invalidate an identical graph."""
+        experiment = _build_experiment()
+        experiment.vector_store_config = MagicMock(provider="neo4j")
+        foundation_model = MagicMock()
+        foundation_model.model_id = "kg-extractor"
+        foundation_model.params.temperature = 0.2
+        foundation_model.params.max_completion_tokens = 512
+        embedding_model = MagicMock()
+        embedding_model.model_id = "embedding"
+        embedding_model.params = {"embedding_dimension": 384}
+        experiment.kg_extraction_config = {
+            "mode": "constrained",
+            "max_completion_tokens": 2048,
+            "max_concurrent": 8,
+            "max_retries": 9,
+            "retry_base_seconds": 2.0,
+            "sdk_max_retries": 1,
+            "rate_limit_breaker_threshold": 3,
+        }
+
+        captured: dict = {}
+
+        def stop_before_indexing(indexing_params):
+            captured.update(indexing_params)
+            raise _StopBeforeIndexing
+
+        experiment._get_reusable_collection_name = stop_before_indexing
+        params = {
+            "template_id": "agentic_graph_rag",
+            AI4RAGParamNames.FOUNDATION_MODEL: foundation_model,
+            AI4RAGParamNames.EMBEDDING_MODEL: embedding_model,
+            AI4RAGParamNames.CHUNKING_METHOD: "recursive",
+            AI4RAGParamNames.CHUNK_SIZE: 1024,
+            AI4RAGParamNames.CHUNK_OVERLAP: 0,
+            AI4RAGParamNames.RETRIEVAL_METHOD: "simple",
+            AI4RAGParamNames.WINDOW_SIZE: 0,
+            AI4RAGParamNames.NUMBER_OF_CHUNKS: 3,
+            AI4RAGParamNames.SEARCH_MODE: "graph",
+            AI4RAGParamNames.RANKER_STRATEGY: "",
+            AI4RAGParamNames.RANKER_K: 0,
+            AI4RAGParamNames.RANKER_ALPHA: 1,
+        }
+
+        with pytest.raises(_StopBeforeIndexing):
+            experiment.run_single_evaluation(params)
+
+        assert captured["knowledge_graph"]["extraction_config"] == {
+            "mode": "constrained",
+            "max_completion_tokens": 2048,
         }
 
     def test_pattern_omits_graph_extraction_settings_for_non_neo4j_store(self):

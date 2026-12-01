@@ -55,7 +55,10 @@ from ai4rag.rag.vector_store.base_vector_store import BaseVectorStore
 from ai4rag.rag.vector_store.config import BaseVectorStoreConfig, PGVectorConfig
 from ai4rag.rag.vector_store.get_vector_store import get_vector_store
 from ai4rag.rag.vector_store.neo4j import Neo4jGraphRetrievalConfig
-from ai4rag.rag.vector_store.neo4j_utils import DEFAULT_KG_EXTRACTION_MAX_COMPLETION_TOKENS
+from ai4rag.rag.vector_store.neo4j_utils import (
+    DEFAULT_KG_EXTRACTION_MAX_COMPLETION_TOKENS,
+    content_kg_extraction_config,
+)
 from ai4rag.search_space.src.parameter import Parameter
 from ai4rag.search_space.src.search_space import AI4RAGSearchSpace
 from ai4rag.utils.constants import AI4RAGParamNames, ExperimentStep, PreSelectorConstants
@@ -173,13 +176,6 @@ class AI4RAGExperiment:
         self.known_observations: list[dict] | None = kwargs.pop("known_observations", None)
         self.inference_max_threads: int = kwargs.pop("inference_max_threads", 10)
         self.kg_extraction_config: dict[str, Any] | None = kwargs.pop("kg_extraction_config", None)
-        self.kg_max_concurrent: int | None = kwargs.pop("kg_max_concurrent", None)
-        if self.kg_max_concurrent is not None and (
-            isinstance(self.kg_max_concurrent, bool)
-            or not isinstance(self.kg_max_concurrent, int)
-            or self.kg_max_concurrent < 1
-        ):
-            raise ValueError("kg_max_concurrent must be a positive integer or None.")
         graph_retrieval_config = kwargs.pop("graph_retrieval_config", None)
         if graph_retrieval_config is None:
             self.graph_retrieval_config: Neo4jGraphRetrievalConfig | None = (
@@ -470,7 +466,9 @@ class AI4RAGExperiment:
                         "max_completion_tokens", DEFAULT_KG_EXTRACTION_MAX_COMPLETION_TOKENS
                     ),
                 },
-                "extraction_config": kg_extraction_config,
+                # Execution-only knobs (concurrency, retries, breaker) never
+                # change the extracted graph, so they stay out of the reuse key.
+                "extraction_config": content_kg_extraction_config(kg_extraction_config),
             }
 
         logger.info("Using indexing params: %s", indexing_params)
@@ -553,12 +551,7 @@ class AI4RAGExperiment:
         collection_name = vector_store.collection_name
 
         with vector_store:
-            self._ensure_index(
-                vector_store,
-                chunking_params,
-                embedding_model_id=embedding_model.model_id,
-                search_mode=search_mode,
-            )
+            self._ensure_index(vector_store, chunking_params, embedding_model_id=embedding_model.model_id)
 
             # Record the built index so a later failure does not force a rebuild.
             self.results.register_collection(
@@ -947,11 +940,7 @@ class AI4RAGExperiment:
         return result
 
     def _ensure_index(
-        self,
-        vector_store: BaseVectorStore,
-        chunking_params: RAGChunkingParamsType,
-        embedding_model_id: str,
-        search_mode: str,
+        self, vector_store: BaseVectorStore, chunking_params: RAGChunkingParamsType, embedding_model_id: str
     ) -> None:
         """Populate the open store unless the experiment already recorded its collection."""
         collection_name = vector_store.collection_name
@@ -987,13 +976,8 @@ class AI4RAGExperiment:
             step=ExperimentStep.EMBEDDING,
         )
 
-        add_documents_kwargs = (
-            {"kg_max_concurrent": self.kg_max_concurrent}
-            if search_mode == "graph" and self.kg_max_concurrent is not None
-            else {}
-        )
         try:
-            vector_store.add_documents(chunked_documents, **add_documents_kwargs)
+            vector_store.add_documents(chunked_documents)
         except Exception as exc:
             raise IndexingError(exc, collection_name, embedding_model_id) from exc
 

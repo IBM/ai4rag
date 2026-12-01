@@ -70,6 +70,9 @@ DEFAULT_KG_LLM_SDK_MAX_RETRIES = 0
 # Abort instead of issuing hundreds of futile requests once the endpoint clearly
 # rejects everything, e.g. when the model subscription token quota is exhausted.
 DEFAULT_KG_RATE_LIMIT_BREAKER_THRESHOLD = 12
+# Cap in-flight extraction requests well below typical MaaS rate limits while
+# still using endpoint capacity for large runs.
+DEFAULT_KG_EXTRACTION_CONCURRENCY = 4
 KG_LLM_RETRY_MAX_BACKOFF_SECONDS = 60.0
 # Small caps keep a single extraction response well inside the completion
 # budget, so a dense chunk cannot spend it all on entities and truncate the JSON.
@@ -79,6 +82,33 @@ KG_MAX_RELATIONSHIPS_PER_CHUNK = 5
 # them; keep them to a short phrase so the JSON stays compact.
 KG_MAX_DESCRIPTION_WORDS = 8
 _RETRYABLE_HTTP_STATUS_CODES = frozenset({408, 409, 425, 429})
+
+# KG extraction settings that only tune how extraction runs (throughput and
+# retry behaviour) and never change the graph a run produces. They are excluded
+# from the experiment's collection-reuse key so tuning them never forces a
+# re-index, and so a concurrency/retry change can reuse an identical collection.
+KG_EXTRACTION_EXECUTION_KEYS = frozenset(
+    {
+        "max_concurrent",
+        "max_retries",
+        "retry_base_seconds",
+        "sdk_max_retries",
+        "rate_limit_breaker_threshold",
+    }
+)
+
+
+def content_kg_extraction_config(config: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Return the KG extraction settings that affect the graph a run produces.
+
+    Drops execution-only keys (see :data:`KG_EXTRACTION_EXECUTION_KEYS`) so the
+    experiment can use the result as a content-addressed collection-reuse key.
+    """
+    if not config:
+        return {}
+    return {key: value for key, value in config.items() if key not in KG_EXTRACTION_EXECUTION_KEYS}
+
+
 # MaaS does not call tools on our behalf, so extraction cannot rely on
 # function calling. The contract is a required JSON Schema instead: every
 # field is listed in ``required`` and every object forbids extra properties,
@@ -237,6 +267,7 @@ def _validate_kg_extraction_config(  # pylint: disable=too-many-branches,too-man
             "retry_base_seconds": DEFAULT_KG_LLM_RETRY_BASE_SECONDS,
             "sdk_max_retries": DEFAULT_KG_LLM_SDK_MAX_RETRIES,
             "rate_limit_breaker_threshold": DEFAULT_KG_RATE_LIMIT_BREAKER_THRESHOLD,
+            "max_concurrent": DEFAULT_KG_EXTRACTION_CONCURRENCY,
             "fail_on_empty_kg": True,
         }
     if not isinstance(config, dict):
@@ -284,6 +315,9 @@ def _validate_kg_extraction_config(  # pylint: disable=too-many-branches,too-man
     fail_on_empty_kg = config.get("fail_on_empty_kg", True)
     if not isinstance(fail_on_empty_kg, bool):
         raise ValueError("kg_extraction_config.fail_on_empty_kg must be a boolean.")
+    max_concurrent = config.get("max_concurrent", DEFAULT_KG_EXTRACTION_CONCURRENCY)
+    if isinstance(max_concurrent, bool) or not isinstance(max_concurrent, int) or max_concurrent < 1:
+        raise ValueError("kg_extraction_config.max_concurrent must be a positive integer.")
     common = {
         "mode": mode,
         "max_completion_tokens": max_completion_tokens,
@@ -294,6 +328,7 @@ def _validate_kg_extraction_config(  # pylint: disable=too-many-branches,too-man
         "retry_base_seconds": float(retry_base_seconds),
         "sdk_max_retries": sdk_max_retries,
         "rate_limit_breaker_threshold": rate_limit_breaker_threshold,
+        "max_concurrent": max_concurrent,
         "fail_on_empty_kg": fail_on_empty_kg,
     }
     if mode == "constrained":

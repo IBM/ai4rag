@@ -29,6 +29,7 @@ from ai4rag.rag.vector_store.neo4j import (
 )
 from ai4rag.rag.vector_store.neo4j_utils import (
     _KG_LEXICAL_GRAPH_CONFIG,
+    DEFAULT_KG_EXTRACTION_CONCURRENCY,
     DEFAULT_KG_LLM_MAX_RETRIES,
     DEFAULT_KG_LLM_RETRY_BASE_SECONDS,
     DEFAULT_KG_LLM_SDK_MAX_RETRIES,
@@ -45,6 +46,7 @@ from ai4rag.rag.vector_store.neo4j_utils import (
     _model_with_sdk_retries,
     _validate_kg_extraction_config,
     _validate_neo4j_search_params,
+    content_kg_extraction_config,
     is_rate_limit_llm_error,
     is_retryable_llm_error,
     kg_retry_delay_seconds,
@@ -294,6 +296,31 @@ class TestNeo4jConfig:
 class TestKGExtractionConfig:
     def test_default_completion_limit_is_1024(self):
         assert _validate_kg_extraction_config(None)["max_completion_tokens"] == 1024
+
+    def test_default_max_concurrent_is_four(self):
+        assert _validate_kg_extraction_config(None)["max_concurrent"] == DEFAULT_KG_EXTRACTION_CONCURRENCY
+
+    @pytest.mark.parametrize("value", [0, -1, True, 1.5, "4"])
+    def test_rejects_invalid_max_concurrent(self, value):
+        with pytest.raises(ValueError, match="max_concurrent must be a positive integer"):
+            _validate_kg_extraction_config({"max_concurrent": value})
+
+    def test_content_config_drops_execution_only_keys(self):
+        assert content_kg_extraction_config(
+            {
+                "mode": "constrained",
+                "max_completion_tokens": 2048,
+                "max_concurrent": 8,
+                "max_retries": 2,
+                "retry_base_seconds": 2.0,
+                "sdk_max_retries": 1,
+                "rate_limit_breaker_threshold": 3,
+            }
+        ) == {"mode": "constrained", "max_completion_tokens": 2048}
+
+    def test_content_config_of_empty_is_empty(self):
+        assert content_kg_extraction_config(None) == {}
+        assert content_kg_extraction_config({}) == {}
 
     def test_default_retry_settings_are_rate_limit_tolerant(self):
         config = _validate_kg_extraction_config(None)
@@ -602,9 +629,23 @@ class TestAddDocuments:
         chunks = self._make_chunks(1)
 
         with patch.object(store, "_run_kg_pipeline") as run_pipeline:
-            store.add_documents(chunks, model=MagicMock(), kg_max_concurrent=4)
+            store.add_documents(chunks, model=MagicMock(), kg_max_concurrent=7)
 
-        assert run_pipeline.call_args.kwargs["max_concurrent"] == 4
+        assert run_pipeline.call_args.kwargs["max_concurrent"] == 7
+
+    def test_uses_configured_kg_concurrency_by_default(self, mock_driver_cls, mock_embedding, neo4j_config):
+        store = Neo4jGraphStore(
+            mock_embedding,
+            neo4j_config,
+            collection_name="ai4rag_col",
+            kg_extraction_config={"max_concurrent": 2},
+        )
+        chunks = self._make_chunks(1)
+
+        with patch.object(store, "_run_kg_pipeline") as run_pipeline:
+            store.add_documents(chunks, model=MagicMock())
+
+        assert run_pipeline.call_args.kwargs["max_concurrent"] == 2
 
     def test_pipeline_reuses_canonical_chunk_id(self, mock_driver_cls, mock_embedding, neo4j_config):
         store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")

@@ -29,6 +29,7 @@ from ai4rag.rag.foundation_models.base_model import BaseFoundationModel
 from ai4rag.rag.vector_store.base_vector_store import BaseVectorStore
 from ai4rag.rag.vector_store.config import Neo4jConfig
 from ai4rag.rag.vector_store.neo4j_utils import (
+    DEFAULT_KG_EXTRACTION_CONCURRENCY,
     KG_BATCH_JSON_SCHEMA_RESPONSE_FORMAT,
     KG_BATCH_RESPONSE_FORMAT,
     KG_MAX_DESCRIPTION_WORDS,
@@ -202,7 +203,6 @@ class Neo4jGraphStore(BaseVectorStore):
     """
 
     _BATCH_SIZE = 512
-    _DEFAULT_KG_EXTRACTION_CONCURRENCY = 4
     _VECTOR_INDEX_WAIT_SECONDS = 600
 
     def __init__(
@@ -354,8 +354,10 @@ class Neo4jGraphStore(BaseVectorStore):
             - ``model`` — foundation model used for entity extraction. When
               omitted and no model was supplied at construction, graph search
               returns ANN seed chunks without entity-based context expansion.
-            - ``kg_max_concurrent`` (int) — maximum concurrent KG extraction
-              requests when a foundation model is present (default 4).
+            - ``kg_max_concurrent`` (int) — override
+              ``kg_extraction_config.max_concurrent`` for this call, i.e. the
+              maximum concurrent KG extraction requests when a foundation
+              model is present (default 4).
         """
         if not documents:
             return
@@ -417,10 +419,9 @@ class Neo4jGraphStore(BaseVectorStore):
                 perform_entity_resolution=kwargs.get("perform_entity_resolution", True),
             )
 
-    @classmethod
-    def _get_kg_max_concurrent(cls, kwargs: Mapping[str, Any]) -> int:
-        """Read and validate the caller's concurrent KG extraction request limit."""
-        value = kwargs.get("kg_max_concurrent", cls._DEFAULT_KG_EXTRACTION_CONCURRENCY)
+    def _get_kg_max_concurrent(self, kwargs: Mapping[str, Any]) -> int:
+        """Resolve the concurrent KG extraction limit (config default, per-call override)."""
+        value = kwargs.get("kg_max_concurrent", self._kg_extraction_config["max_concurrent"])
         if not isinstance(value, int) or isinstance(value, bool) or value < 1:
             raise ValueError("kg_max_concurrent must be a positive integer.")
         return value
@@ -433,7 +434,7 @@ class Neo4jGraphStore(BaseVectorStore):
         self,
         chunks: list[AI4RAGChunk],
         model: Any,
-        max_concurrent: int = _DEFAULT_KG_EXTRACTION_CONCURRENCY,
+        max_concurrent: int = DEFAULT_KG_EXTRACTION_CONCURRENCY,
         on_error: str = "IGNORE",
         perform_entity_resolution: bool = True,
     ) -> None:
