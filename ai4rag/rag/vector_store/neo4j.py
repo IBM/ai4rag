@@ -355,7 +355,7 @@ class Neo4jGraphStore(BaseVectorStore):
               omitted and no model was supplied at construction, graph search
               returns ANN seed chunks without entity-based context expansion.
             - ``kg_max_concurrent`` (int) — maximum concurrent KG extraction
-              requests when a foundation model is present (default 2).
+              requests when a foundation model is present (default 4).
         """
         if not documents:
             return
@@ -1093,8 +1093,14 @@ class Neo4jGraphStore(BaseVectorStore):
 
     def clean_collection(self) -> None:
         """Delete all nodes, KG entities, and the vector index for this collection."""
+        # Drop the vector index and invalidate the online cache under the schema
+        # lock so a concurrent search cannot recreate the index between the drop
+        # and the reset, leaving the cache stale for a now-dropped index.
+        with self._vector_index_lock:
+            with self._driver.session(database=self._config.database) as session:
+                session.run(f"DROP INDEX `{_collection_vector_index_name(self._collection_name)}` IF EXISTS")
+            self._vector_index_online = False
         with self._driver.session(database=self._config.database) as session:
-            session.run(f"DROP INDEX `{_collection_vector_index_name(self._collection_name)}` IF EXISTS")
             session.run(
                 f"MATCH (:{_SCHEMA.ENTITY_LABEL})-[r]->(:{_SCHEMA.ENTITY_LABEL}) "
                 f"WHERE $col IN COALESCE(r.{_SCHEMA.KG_COLLECTIONS}, []) "

@@ -361,6 +361,12 @@ class Neo4jConfig(BaseVectorStoreConfig):
         Database password.
     database : str, default="neo4j"
         Target Neo4j database name (``neo4j`` in Community Edition).
+    liveness_check_timeout : float, default=30.0
+        Seconds the driver waits for a server liveness check before treating
+        the connection as dead.
+    max_connection_lifetime : float, default=300.0
+        Seconds a pooled connection is kept alive before being retired; lower
+        it to spread reconnections across a long-lived store.
     max_transaction_retry_time : float, default=30.0
         Wall-clock budget, in seconds, that the driver spends retrying one
         managed transaction with transient errors. Lower it when retrying a
@@ -391,6 +397,14 @@ class Neo4jConfig(BaseVectorStoreConfig):
         ("NEO4J_USERNAME", "Database user (default neo4j)."),
         ("NEO4J_PASSWORD", "Database password. (required)"),
         ("NEO4J_DATABASE", "Neo4j database name (default neo4j)."),
+        (
+            "NEO4J_LIVENESS_CHECK_TIMEOUT",
+            "Seconds the driver waits for a server liveness check (default 30). (optional)",
+        ),
+        (
+            "NEO4J_MAX_CONNECTION_LIFETIME",
+            "Seconds a pooled connection is kept alive before being retired (default 300). (optional)",
+        ),
         (
             "NEO4J_MAX_TRANSACTION_RETRY_TIME",
             "Seconds the driver retries one transiently failing transaction (default 30). (optional)",

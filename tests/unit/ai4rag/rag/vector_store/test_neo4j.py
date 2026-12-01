@@ -1606,6 +1606,14 @@ class TestCleanAndClose:
         assert legacy_cleanup < chunk_cleanup
         assert any("size(r.ai4rag_kg_collections) = 1 DELETE r" in query for query in queries)
 
+    def test_clean_collection_resets_vector_index_online_flag(self, mock_driver_cls, mock_embedding, neo4j_config):
+        store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
+        store._vector_index_online = True
+
+        store.clean_collection()
+
+        assert store._vector_index_online is False
+
     def test_close_closes_driver(self, mock_driver_cls, mock_embedding, neo4j_config):
         store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
         store.close()
