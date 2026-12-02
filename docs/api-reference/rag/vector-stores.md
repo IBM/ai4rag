@@ -94,7 +94,11 @@ requests concurrently (default `4`); pass `kg_max_concurrent` to
 `Neo4jGraphStore.add_documents()` to override it for a single call. The endpoint
 must accept OpenAI-compatible `json_schema`
 structured output; vLLM supports it by default through xgrammar guided
-decoding, with no additional serving flags.
+decoding, with no additional serving flags. In constrained mode,
+`kg_extraction_config.node_labels` and `kg_extraction_config.relationship_types`
+override the default seven-label/six-type taxonomy; both are reflected in the
+prompt and, for `json_schema`, in the response-format `enum` constraints. They
+only apply to constrained mode and are part of the collection-reuse key.
 
 ::: ai4rag.rag.vector_store.neo4j
     options:

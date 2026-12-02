@@ -33,7 +33,9 @@ from ai4rag.rag.vector_store.neo4j_utils import (
     DEFAULT_KG_LLM_MAX_RETRIES,
     DEFAULT_KG_LLM_RETRY_BASE_SECONDS,
     DEFAULT_KG_LLM_SDK_MAX_RETRIES,
+    DEFAULT_KG_NODE_LABELS,
     DEFAULT_KG_RATE_LIMIT_BREAKER_THRESHOLD,
+    DEFAULT_KG_RELATIONSHIP_TYPES,
     KG_BATCH_JSON_SCHEMA_RESPONSE_FORMAT,
     KG_BATCH_RESPONSE_FORMAT,
     KG_LLM_RETRY_MAX_BACKOFF_SECONDS,
@@ -47,8 +49,10 @@ from ai4rag.rag.vector_store.neo4j_utils import (
     _validate_kg_extraction_config,
     _validate_neo4j_search_params,
     content_kg_extraction_config,
+    describe_kg_taxonomy,
     is_rate_limit_llm_error,
     is_retryable_llm_error,
+    kg_batch_json_schema_response_format,
     kg_retry_delay_seconds,
 )
 
@@ -375,6 +379,121 @@ class TestKGExtractionConfig:
         config = _validate_kg_extraction_config({"response_format": "json_object"})
 
         assert config["response_format"] == "json_object"
+
+    def test_default_taxonomy_is_small_and_general(self):
+        config = _validate_kg_extraction_config(None)
+
+        assert config["node_labels"] == DEFAULT_KG_NODE_LABELS
+        assert config["relationship_types"] == DEFAULT_KG_RELATIONSHIP_TYPES
+        assert len(config["node_labels"]) == 7
+        assert len(config["relationship_types"]) == 6
+        assert set(config["node_labels"]) == {
+            "Person",
+            "Organization",
+            "Place",
+            "Event",
+            "Product",
+            "Technology",
+            "Concept",
+        }
+        assert set(config["relationship_types"]) == {
+            "RELATED_TO",
+            "PART_OF",
+            "LOCATED_IN",
+            "CREATED_BY",
+            "MENTIONS",
+            "USES",
+        }
+
+    def test_default_taxonomy_does_not_reuse_reserved_schema_names(self):
+        reserved_labels = {"Document", "Chunk", "__Entity__"}
+        reserved_types = {"CONTAINS", "FROM_CHUNK"}
+
+        assert reserved_labels.isdisjoint(DEFAULT_KG_NODE_LABELS)
+        assert reserved_types.isdisjoint(DEFAULT_KG_RELATIONSHIP_TYPES)
+
+    def test_accepts_a_custom_taxonomy_in_constrained_mode(self):
+        config = _validate_kg_extraction_config(
+            {
+                "node_labels": ["Person", "Software"],
+                "relationship_types": ["MAINTAINED_BY"],
+            }
+        )
+
+        assert config["node_labels"] == ("Person", "Software")
+        assert config["relationship_types"] == ("MAINTAINED_BY",)
+
+    @pytest.mark.parametrize(
+        ("config", "message"),
+        [
+            ({"node_labels": "Person"}, "node_labels must be a list of names"),
+            ({"node_labels": []}, "node_labels must not be empty"),
+            ({"node_labels": ["has space"]}, "node_labels entries must be Cypher-safe names"),
+            ({"node_labels": ["Person", "person"]}, "node_labels contains a duplicate entry"),
+            ({"node_labels": ["Document"]}, "node_labels entry 'Document' is reserved"),
+            ({"relationship_types": ["FROM_CHUNK"]}, "relationship_types entry 'FROM_CHUNK' is reserved"),
+            ({"relationship_types": [f"T{i}" for i in range(33)]}, "accepts at most 32 entries"),
+        ],
+    )
+    def test_rejects_invalid_taxonomies(self, config, message):
+        with pytest.raises(ValueError, match=message):
+            _validate_kg_extraction_config(config)
+
+    def test_rejects_a_taxonomy_in_free_mode(self):
+        with pytest.raises(ValueError, match="only apply to constrained mode"):
+            _validate_kg_extraction_config(
+                {"mode": "free", "max_entities_per_chunk": 5, "max_relationships_per_chunk": 5, "node_labels": ["X"]}
+            )
+
+    def test_taxonomy_is_part_of_the_collection_reuse_key(self):
+        config = {"node_labels": ["Person", "Software"], "max_concurrent": 8}
+
+        assert content_kg_extraction_config(config) == {"node_labels": ["Person", "Software"]}
+
+    def test_json_schema_enums_mirror_the_configured_taxonomy(self):
+        config = _validate_kg_extraction_config(
+            {"node_labels": ["Person", "Software"], "relationship_types": ["MAINTAINED_BY"]}
+        )
+
+        chunk_schema = kg_batch_json_schema_response_format(config)["json_schema"]["schema"]["properties"]["chunks"][
+            "items"
+        ]
+
+        assert chunk_schema["properties"]["nodes"]["items"]["properties"]["label"]["enum"] == [
+            "Person",
+            "Software",
+        ]
+        assert chunk_schema["properties"]["relationships"]["items"]["properties"]["type"]["enum"] == ["MAINTAINED_BY"]
+
+    def test_free_mode_json_schema_leaves_names_unconstrained(self):
+        config = _validate_kg_extraction_config(
+            {"mode": "free", "max_entities_per_chunk": 5, "max_relationships_per_chunk": 5}
+        )
+
+        chunk_schema = kg_batch_json_schema_response_format(config)["json_schema"]["schema"]["properties"]["chunks"][
+            "items"
+        ]
+
+        assert "enum" not in chunk_schema["properties"]["nodes"]["items"]["properties"]["label"]
+        assert "enum" not in chunk_schema["properties"]["relationships"]["items"]["properties"]["type"]
+
+    def test_taxonomy_description_explains_ambiguous_types(self):
+        text = describe_kg_taxonomy(
+            DEFAULT_KG_NODE_LABELS,
+            ("RELATED_TO", "PART_OF", "BELONGS_TO"),
+        )
+
+        assert "PART_OF (A is a component of B)" in text
+        assert "BELONGS_TO (A is a member of the group or set B)" in text
+        assert "RELATED_TO (fallback; use only when no other type fits)" in text
+
+    def test_opt_in_types_keep_their_hints(self):
+        text = describe_kg_taxonomy(("Process", "Metric"), ("DEPENDS_ON", "EMPLOYS"))
+
+        assert "Process (a workflow, procedure, or pipeline)" in text
+        assert "Metric (a measurement, KPI, or score)" in text
+        assert "DEPENDS_ON (A cannot work without B)" in text
+        assert "EMPLOYS (A employs or contains B as a member)" in text
 
     def test_rejects_an_unknown_response_format(self):
         with pytest.raises(ValueError, match="response_format must be 'json_object' or 'json_schema'"):
@@ -877,6 +996,33 @@ class TestAddDocuments:
 
         assert "Return only this JSON object" in prompt
         assert "Examples (format only" in prompt
+
+    def test_kg_batch_prompt_uses_the_configured_taxonomy(self, mock_driver_cls, mock_embedding, neo4j_config):
+        """Custom labels must appear in the prompt and in the format example."""
+        store = Neo4jGraphStore(
+            mock_embedding,
+            neo4j_config,
+            collection_name="ai4rag_col",
+            kg_extraction_config={
+                "node_labels": ["Software", "Team"],
+                "relationship_types": ["MAINTAINED_BY"],
+            },
+        )
+
+        prompt = store._build_kg_batch_prompt(self._make_chunks(1))
+
+        assert "Node labels: Software, Team" in prompt
+        assert '"label":"Software"' in prompt
+        assert '"label":"Team"' in prompt
+        assert '"type":"MAINTAINED_BY"' in prompt
+
+    def test_kg_batch_prompt_explains_the_default_taxonomy_types(self, mock_driver_cls, mock_embedding, neo4j_config):
+        store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
+
+        prompt = store._build_kg_batch_prompt(self._make_chunks(1))
+
+        assert 'read as "A TYPE B"' in prompt
+        assert "PART_OF (A is a component of B)" in prompt
 
     def test_kg_pipeline_raises_when_every_chunk_is_skipped(
         self, mock_driver_cls, mock_embedding, neo4j_config, caplog

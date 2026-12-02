@@ -30,7 +30,6 @@ from ai4rag.rag.vector_store.base_vector_store import BaseVectorStore
 from ai4rag.rag.vector_store.config import Neo4jConfig
 from ai4rag.rag.vector_store.neo4j_utils import (
     DEFAULT_KG_EXTRACTION_CONCURRENCY,
-    KG_BATCH_JSON_SCHEMA_RESPONSE_FORMAT,
     KG_BATCH_RESPONSE_FORMAT,
     KG_MAX_DESCRIPTION_WORDS,
     KG_MAX_ENTITIES_PER_CHUNK,
@@ -43,7 +42,9 @@ from ai4rag.rag.vector_store.neo4j_utils import (
     _LLMAdapter,
     _validate_kg_extraction_config,
     _validate_neo4j_search_params,
+    describe_kg_taxonomy,
     is_rate_limit_llm_error,
+    kg_batch_json_schema_response_format,
 )
 from ai4rag.rag.vector_store.utils import (
     iter_unique_chunks,
@@ -443,7 +444,9 @@ class Neo4jGraphStore(BaseVectorStore):
         kg_writer = _CanonicalKGWriter(self._driver, self._config.database, self._collection_name)
         recording_mode = self._kg_extraction_config["response_format"]
         response_format = (
-            KG_BATCH_JSON_SCHEMA_RESPONSE_FORMAT if recording_mode == "json_schema" else KG_BATCH_RESPONSE_FORMAT
+            kg_batch_json_schema_response_format(self._kg_extraction_config)
+            if recording_mode == "json_schema"
+            else KG_BATCH_RESPONSE_FORMAT
         )
         llm = _LLMAdapter(
             model,
@@ -630,11 +633,12 @@ class Neo4jGraphStore(BaseVectorStore):
 
     def _build_kg_batch_prompt(self, chunks: list[AI4RAGChunk]) -> str:
         """Build the strict, provenance-preserving extraction request."""
+        node_labels: tuple[str, ...] = ()
+        relationship_types: tuple[str, ...] = ()
         if self._kg_extraction_config["mode"] == "constrained":
-            schema = (
-                "Node labels: Person, Organization, Place, Concept, Event, Product, Technology. "
-                "Relationship types: RELATED_TO, PART_OF, LOCATED_IN, BELONGS_TO, CREATED_BY, MENTIONS."
-            )
+            node_labels = tuple(self._kg_extraction_config["node_labels"])
+            relationship_types = tuple(self._kg_extraction_config["relationship_types"])
+            schema = describe_kg_taxonomy(node_labels, relationship_types)
             max_entities = KG_MAX_ENTITIES_PER_CHUNK
             max_relationships = KG_MAX_RELATIONSHIPS_PER_CHUNK
         else:
@@ -642,6 +646,17 @@ class Neo4jGraphStore(BaseVectorStore):
             max_entities = self._kg_extraction_config["max_entities_per_chunk"]
             max_relationships = self._kg_extraction_config["max_relationships_per_chunk"]
         payload = [{"chunk_id": chunk.chunk_id, "text": chunk.text} for chunk in chunks]
+        # Examples must only use names from the configured taxonomy, or the model
+        # may copy a label the endpoint would then reject.
+        ordered_labels = [label for label in ("Person", "Product") if label in node_labels]
+        ordered_labels += [label for label in node_labels if label not in ordered_labels]
+        example_labels = tuple((ordered_labels + ordered_labels + ["Person", "Product"])[:2])
+        if "CREATED_BY" in relationship_types:
+            example_type = "CREATED_BY"
+        elif relationship_types:
+            example_type = relationship_types[0]
+        else:
+            example_type = "RELATED_TO"
         contract = (
             "Return only this JSON object, with exactly this structure:\n"
             + '{"chunks":[{"chunk_id":"input chunk ID","nodes":[{"id":"local ID","label":"type",'
@@ -651,9 +666,9 @@ class Neo4jGraphStore(BaseVectorStore):
             + "Examples (format only; do not copy their facts or IDs):\n"
             + 'Input: [{"chunk_id":"example-relationship","text":"Ada created Atlas."}]\n'
             + 'Output: {"chunks":[{"chunk_id":"example-relationship","nodes":['
-            + '{"id":"n1","label":"Person","properties":{"name":"Ada"}},'
-            + '{"id":"n2","label":"Product","properties":{"name":"Atlas"}}],'
-            + '"relationships":[{"start_node_id":"n2","end_node_id":"n1","type":"CREATED_BY"}]}]}\n'
+            + f'{{"id":"n1","label":"{example_labels[0]}","properties":{{"name":"Ada"}}}},'
+            + f'{{"id":"n2","label":"{example_labels[1]}","properties":{{"name":"Atlas"}}}}],'
+            + f'"relationships":[{{"start_node_id":"n2","end_node_id":"n1","type":"{example_type}"}}]}}]}}\n'
             + 'Input: [{"chunk_id":"example-empty","text":"The and if or but."}]\n'
             + 'Output: {"chunks":[{"chunk_id":"example-empty","nodes":[],"relationships":[]}]}\n'
         )

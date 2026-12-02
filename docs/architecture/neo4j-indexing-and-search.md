@@ -107,12 +107,29 @@ Each chunk is therefore one KG extraction input; an upstream chunk that is too l
 
 | Extraction mode | Behavior |
 | --- | --- |
-| `constrained` (default) | Uses ai4rag's fixed entity and relationship type sets, and caps extraction at 5 entities and 5 relationships per chunk. |
+| `constrained` (default) | Uses a configurable entity and relationship type set (default 7 labels and 6 types), and caps extraction at 5 entities and 5 relationships per chunk. |
 | `free` | Passes `schema="FREE"`, lets the model choose types, and uses positive per-chunk entity and relationship limits. |
 
 The prompt states both caps as hard limits and asks the model to keep entity names and any
 schema-required descriptions to a short phrase (`KG_MAX_DESCRIPTION_WORDS`, default 8), so a dense
 chunk cannot spend the completion budget on verbose output and truncate the JSON.
+
+Constrained mode ships with seven general node labels (`Person`, `Organization`, `Place`, `Event`,
+`Product`, `Technology`, `Concept`) and six relationship types (`RELATED_TO`, `PART_OF`, `LOCATED_IN`,
+`CREATED_BY`, `MENTIONS`, `USES`). Additional names such as `Process`, `Regulation`, `Metric`,
+`Project`, `BELONGS_TO`, `DEPENDS_ON`, or `EMPLOYS` are opt-in and can be appended through the same
+config keys. Override either set with
+`kg_extraction_config.node_labels` and `kg_extraction_config.relationship_types`. The prompt renders a
+short usage hint for every known entry so overlapping types stay distinguishable (`PART_OF` is
+composition, `BELONGS_TO` is membership, `RELATED_TO` is the fallback), and the format examples are
+generated from the configured set so the model never copies a label the endpoint would reject.
+In `json_schema` mode both fields are emitted as `enum` constraints, so a structured-output-capable
+endpoint rejects off-list values instead of inventing labels that would split entity identity. Custom
+sets are validated: entries must be Cypher-safe names, unique case-insensitively, at most 32 per set,
+and must not reuse ai4rag's own `Document`/`Chunk`/`__Entity__` labels or `CONTAINS`/`FROM_CHUNK`
+relationship types. Because the taxonomy is part of the content-addressed collection-reuse key,
+changing it triggers a rebuild. Keep both sets small: every distinct label splits entity identity in the
+collection-scoped merge key.
 
 Both modes accept `kg_extraction_config.max_completion_tokens`, a positive integer
 defaulting to `1024`. It caps each entity-extraction response independently of the
