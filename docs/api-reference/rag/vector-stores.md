@@ -77,8 +77,8 @@ never embedded in generated artefacts.
 
 ## Neo4j
 
-Graph-only backend: indexing extracts entities and relationships via
-`SimpleKGPipeline`, and `search()` only accepts `search_mode="graph"`. See
+Graph-only backend: indexing extracts entities and relationships with a
+per-chunk KG extractor, and `search()` only accepts `search_mode="graph"`. See
 [Neo4j Indexing and Graph Search](../../architecture/neo4j-indexing-and-search.md)
 for the full indexing/retrieval flow.
 

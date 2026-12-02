@@ -31,7 +31,7 @@ flowchart TD
     B --> C[Canonical AI4RAGChunk]
     C --> D[embed_documents]
     D --> E[Neo4j Document and Chunk nodes]
-    C --> F[SimpleKGPipeline + foundation model]
+    C --> F[Per-chunk KG extractor + foundation model]
     F --> G[Entities and relationships]
     Q[Question] --> I[Two concurrent search routes]
     E --> I
@@ -132,7 +132,7 @@ The public indexing paths are:
 
 | Path | Input | Graph result |
 | --- | --- | --- |
-| `add_documents(chunks, model=model)` | `AI4RAGChunk` objects | Stores canonical chunks, extracts and links entities through `SimpleKGPipeline`, and is the AutoRAG path. |
+| `add_documents(chunks, model=model)` | `AI4RAGChunk` objects | Stores canonical chunks, extracts and links entities through the per-chunk KG extractor, and is the AutoRAG path. |
 | `build_knowledge_graph_from_documents(documents, model)` | Docling documents | Splits documents into canonical chunks, calls `add_documents()` with the model, and uses the same persistent Document and Chunk schema. |
 
 `build_knowledge_graph_from_documents()` uses its `chunk_size` and `chunk_overlap` as character counts for `FixedSizeSplitter`; the experiment's `recursive` chunker uses token estimates instead.
@@ -153,7 +153,7 @@ By default, each requests `route_k = max(2 * k, 10)` candidates; fused output is
 | Route | Implementation | Returned evidence |
 | --- | --- | --- |
 | Direct vector | `VectorRetriever` on `{collection}__embedding` | Semantically similar canonical chunks without expansion. |
-| Local graph | `VectorCypherRetriever` on the same seed index | Individual chunks reached through shared entities and optional entity-to-entity paths; a seed is returned only when it has no graph neighbors. |
+| Local graph | `VectorCypherRetriever` on the same seed index | Individual chunks reached through shared entities and optional entity-to-entity links; a seed is returned only when it has no graph neighbors. |
 
 The local Cypher query scopes seeds and discovered neighbor chunks to the active collection.
 Direct entity expansion follows `(entity:__Entity__)-[:FROM_CHUNK]->(chunk)` links.
@@ -165,11 +165,11 @@ The local route deduplicates candidate nodes and limits its results to `route_k`
 Entity-linked neighbors are ranked by their own embedding's cosine similarity to the query, then by the count of entities they share with the seed.
 The per-seed entity limit is applied after that ordering.
 Relationship pivots are ranked by their degree within the collection before the pivot limit is applied.
-Relationship-linked chunks are ranked by their own cosine similarity, then by the number and length of paths from those pivots, before the relationship-neighbor limit is applied.
+Relationship-linked chunks are ranked by their own cosine similarity, then by the number of distinct related entities reached from those pivots and the shortest hop count, before the relationship-neighbor limit is applied.
 
 The local route independently rescores every selected chunk, including neighbors reached from multiple seeds.
 Its score is `0.8 * cosine_similarity + 0.2 * graph_strength / (1 + graph_strength)`.
-Graph strength sums shared-entity counts and path counts discounted by hop length.
+Graph strength sums shared-entity counts and distinct related-entity counts discounted by hop length.
 Candidates sort by this score, then graph strength, then their stable canonical chunk ID—not Neo4j `elementId`.
 This is a lightweight bi-encoder rescore, not a cross-encoder judgment.
 
@@ -241,3 +241,9 @@ Graph indexing adds embedding, LLM extraction, and graph-write costs.
 Exact collection reuse avoids them.
 Changing the indexed foundation-model ID, temperature, KG-specific maximum completion tokens, or the content-relevant `kg_extraction_config` settings changes the experiment's collection-reuse key. Changing only the answer-generation completion-token limit, request concurrency, or retry policy does not require a new collection.
 Search still returns direct vector evidence when graph extraction yields no useful links, while increasing final `k` increases the amount of prompt context.
+
+Relationship expansion runs as one Cypher query inside the Neo4j server, so its working set competes with the server heap.
+The query aggregates over distinct related entities rather than binding every path, which keeps memory proportional to the number of reachable entities instead of the number of simple paths.
+If Neo4j still reports an out-of-heap error (`TransientError.General.OutOfMemoryError`, `51N36`), the store raises `Neo4jMemoryError` immediately instead of letting the driver retry the query.
+Lower `entity_relationship_hops`, `entity_pivot_limit`, or `relationship_neighbor_limit` to shrink the expansion, or raise the Neo4j heap.
+`Neo4jConfig.max_transaction_retry_time` (env `NEO4J_MAX_TRANSACTION_RETRY_TIME`, default 30 seconds) caps how long the driver retries any single transient failure.

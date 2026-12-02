@@ -63,11 +63,11 @@ _NEO4J_GRAPHRAG_LOGGERS = (
 
 @contextmanager
 def _suppress_neo4j_graphrag_info_logs() -> Iterator[None]:
-    """Prevent GraphRAG from logging document text passed to the KG pipeline.
+    """Prevent GraphRAG loggers from recording document text passed to the KG path.
 
-    ``SimpleKGPipeline`` logs its complete run parameters at INFO level. Those
-    parameters include every input chunk's text, so retain only warnings and
-    errors while the pipeline processes user content.
+    Neo4j GraphRAG logs its complete run parameters at INFO level, and those
+    parameters include the text of every input chunk. Retain only warnings and
+    errors while user content is processed or embedded.
     """
     configured_loggers = [logging.getLogger(name) for name in _NEO4J_GRAPHRAG_LOGGERS]
     previous_levels = [configured_logger.level for configured_logger in configured_loggers]
@@ -184,10 +184,11 @@ class Neo4jGraphStore(BaseVectorStore):
     """Graph-only vector store backed by Neo4j.
 
     ``add_documents`` stores one Document and Chunk set per collection. When a
-    foundation model is supplied, ``SimpleKGPipeline`` extracts entities and
-    relations from those chunks, and the graph writer links them back by chunk
-    ID. Graph search uses the collection-specific vector index and expands
-    context through ``__Entity__`` → ``FROM_CHUNK`` links.
+    foundation model is supplied, a per-chunk extractor asks for a strict JSON
+    Schema response, validates each returned graph locally, and the graph
+    writer links the entities back by chunk ID. Graph search uses the
+    collection-specific vector index and expands context through
+    ``__Entity__`` → ``FROM_CHUNK`` links.
 
     Parameters
     ----------
@@ -1028,10 +1029,11 @@ class Neo4jGraphStore(BaseVectorStore):
         chunk_overlap : int, default=200
             Overlap in characters between consecutive chunks.
         on_error : str, default="IGNORE"
-            Error handling strategy passed to ``SimpleKGPipeline``
-            (``"IGNORE"`` or ``"RAISE"``).
+            Error handling strategy for a chunk whose KG response cannot be
+            parsed (``"IGNORE"`` skips it, ``"RAISE"`` fails the run).
         perform_entity_resolution : bool, default=True
-            Whether to merge duplicate entity nodes after extraction.
+            Deprecated: entity identity is resolved during ingestion, so
+            passing ``False`` only logs that the option is redundant.
         """
         splitter = FixedSizeSplitter(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
 

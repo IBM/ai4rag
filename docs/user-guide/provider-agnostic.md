@@ -469,7 +469,7 @@ class MyCustomVectorStore(BaseVectorStore):
 | `MilvusConfig` | Milvus — remote server or Zilliz Cloud only (hybrid: dense + BM25) | `uri` (required, must be `http(s)://`; raises `ValueError` otherwise; plaintext `http://` only allowed against a local or in-cluster host), `token`, `ca_cert` | `MILVUS_URI` (required, must be `http(s)://`), `MILVUS_TOKEN`, `MILVUS_CA_CERT` |
 | `MilvusLiteConfig` | Milvus Lite — embedded, local file only (hybrid: dense + BM25) | `db_path` (local file path; defaults to `"./ai4rag_milvus_lite.db"`; raises `ValueError` if given a `http(s)://` value) | `MILVUS_LITE_DB_PATH` (optional) |
 | `PGVectorConfig` | PostgreSQL + pgvector (hybrid: dense + full-text) | `host`, `port`, `dbname`, `user`, `password`, `ca_cert` (PEM text for a private CA; non-local hosts always get verified TLS) | `PGVECTOR_HOST`, `PGVECTOR_PORT`, `PGVECTOR_DB`, `PGVECTOR_USER`, `PGVECTOR_PASSWORD`, `PGVECTOR_CA_CERT` |
-| `Neo4jConfig` | Neo4j — graph-only (`search_mode="graph"`, no hybrid/vector modes) | `uri` (required; `neo4j+s://` or `bolt+s://` for verified TLS), `username` (default `"neo4j"`), `password` (required), `database` (default `"neo4j"`), `ca_cert` (optional inline PEM CA text) | `NEO4J_URI` (required), `NEO4J_USERNAME`, `NEO4J_PASSWORD` (required), `NEO4J_DATABASE`, `NEO4J_CA_CERT` |
+| `Neo4jConfig` | Neo4j — graph-only (`search_mode="graph"`, no hybrid/vector modes) | `uri` (required; `neo4j+s://` or `bolt+s://` for verified TLS), `username` (default `"neo4j"`), `password` (required), `database` (default `"neo4j"`), `ca_cert` (optional inline PEM CA text), `liveness_check_timeout` (default `30`), `max_connection_lifetime` (default `300`), `max_transaction_retry_time` (default `30`) | `NEO4J_URI` (required), `NEO4J_USERNAME`, `NEO4J_PASSWORD` (required), `NEO4J_DATABASE`, `NEO4J_CA_CERT`, `NEO4J_LIVENESS_CHECK_TIMEOUT`, `NEO4J_MAX_CONNECTION_LIFETIME`, `NEO4J_MAX_TRANSACTION_RETRY_TIME` |
 
 Both `MilvusConfig` and `MilvusLiteConfig` are served by the same `MilvusVectorStore` implementation; they only differ in where the data lives (remote server vs. local file) and are validated to prevent mixing the two up (see the note under [Milvus Lite (Embedded, Local File)](#milvus-lite-embedded-local-file)).
 
@@ -493,6 +493,12 @@ allowed only for local or in-cluster hosts. `neo4j+ssc://` and `bolt+ssc://` are
 because they bypass certificate verification. Passwords and CA text are excluded from
 `Neo4jConfig` representations.
 
+`max_transaction_retry_time` bounds how long the driver retries a single transiently
+failing managed transaction. Lower it when a failure is deterministic — for example a
+heap exhaustion during graph expansion, which raises `Neo4jMemoryError` — so the error is
+reported instead of retried for the full budget. The other two timeouts, along with this
+one, must be positive numbers.
+
 Each config class is a frozen, keyword-only dataclass with a `.from_env()` classmethod that builds an instance from the environment variables above:
 
 ```python
@@ -508,6 +514,7 @@ milvus_config = MilvusConfig.from_env()
 pgvector_config = PGVectorConfig.from_env()
 
 # Neo4j, reading NEO4J_URI / NEO4J_USERNAME / NEO4J_PASSWORD / NEO4J_DATABASE / NEO4J_CA_CERT
+# and the optional NEO4J_LIVENESS_CHECK_TIMEOUT / NEO4J_MAX_CONNECTION_LIFETIME / NEO4J_MAX_TRANSACTION_RETRY_TIME
 neo4j_config = Neo4jConfig.from_env()
 ```
 

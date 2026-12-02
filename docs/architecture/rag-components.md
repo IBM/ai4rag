@@ -857,7 +857,7 @@ results = vector_store.search(
 
 ### Neo4jGraphStore
 
-Graph-only backend backed by Neo4j (`neo4j-graphrag`), configured via `Neo4jConfig`. Unlike the other backends, `search()` only accepts `search_mode="graph"` — there is no vector/hybrid mode. `add_documents()` stores canonical chunks and, when constructed with a `foundation_model`, runs `SimpleKGPipeline` to extract entities and relationships per chunk; `search()` fuses direct vector retrieval with graph-expanded (entity-neighbor and relationship-hop) retrieval via reciprocal-rank fusion. See [Neo4j Indexing and Graph Search](neo4j-indexing-and-search.md) for the full flow and `Neo4jGraphRetrievalConfig` tuning knobs.
+Graph-only backend backed by Neo4j (`neo4j-graphrag`), configured via `Neo4jConfig`. Unlike the other backends, `search()` only accepts `search_mode="graph"` — there is no vector/hybrid mode. `add_documents()` stores canonical chunks and, when constructed with a `foundation_model`, extracts entities and relationships per chunk with a strict JSON Schema contract and validates each returned graph locally; `search()` fuses direct vector retrieval with graph-expanded (entity-neighbor and relationship-hop) retrieval via reciprocal-rank fusion. See [Neo4j Indexing and Graph Search](neo4j-indexing-and-search.md) for the full flow and `Neo4jGraphRetrievalConfig` tuning knobs.
 
 ```python
 from ai4rag.rag.vector_store import Neo4jConfig, get_vector_store
