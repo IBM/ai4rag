@@ -25,6 +25,10 @@ from ai4rag.evaluator.llmaj_evaluator import LLMaJEvaluator
 from ai4rag.evaluator.metric import Metrics, RAGMetric
 from ai4rag.evaluator.unitxt_evaluator import UnitxtEvaluator
 from ai4rag.rag.vector_store.config import MilvusLiteConfig
+from ai4rag.rag.vector_store.neo4j_schema import (
+    DEFAULT_KG_NODE_LABELS,
+    DEFAULT_KG_RELATIONSHIP_TYPES,
+)
 from ai4rag.search_space.src.parameter import Parameter
 from ai4rag.search_space.src.search_space import AI4RAGSearchSpace
 from ai4rag.utils.constants import AI4RAGParamNames
@@ -179,7 +183,16 @@ class TestGraphCollectionReuse:
         assert captured["knowledge_graph"] == {
             "model_id": "kg-extractor",
             "model_params": {"temperature": 0.2, "max_completion_tokens": 1024},
-            "extraction_config": experiment.kg_extraction_config,
+            "extraction_config": {
+                "mode": "free",
+                "max_completion_tokens": 1024,
+                "response_format": "json_schema",
+                "max_skipped_chunks": 0,
+                "partial_failure_policy": "degrade",
+                "fail_on_empty_kg": True,
+                "max_entities_per_chunk": 3,
+                "max_relationships_per_chunk": 4,
+            },
         }
 
     def test_reuse_key_excludes_execution_only_kg_settings(self):
@@ -232,7 +245,68 @@ class TestGraphCollectionReuse:
         assert captured["knowledge_graph"]["extraction_config"] == {
             "mode": "constrained",
             "max_completion_tokens": 2048,
+            "response_format": "json_schema",
+            "max_skipped_chunks": 0,
+            "partial_failure_policy": "degrade",
+            "fail_on_empty_kg": True,
+            "node_labels": DEFAULT_KG_NODE_LABELS,
+            "relationship_types": DEFAULT_KG_RELATIONSHIP_TYPES,
         }
+
+    def test_reuse_key_is_canonical_for_equivalent_kg_configs(self):
+        """``None`` and an explicit-defaults dict must resolve to the same key."""
+        captured_configs: list[dict] = []
+
+        def capture(kg_extraction_config):
+            experiment = _build_experiment()
+            experiment.vector_store_config = MagicMock(provider="neo4j")
+            experiment.kg_extraction_config = kg_extraction_config
+            foundation_model = MagicMock()
+            foundation_model.model_id = "kg-extractor"
+            foundation_model.params.temperature = 0.2
+            embedding_model = MagicMock()
+            embedding_model.model_id = "embedding"
+            embedding_model.params = {"embedding_dimension": 384}
+
+            def stop_before_indexing(indexing_params):
+                captured_configs.append(indexing_params["knowledge_graph"]["extraction_config"])
+                raise _StopBeforeIndexing
+
+            experiment._get_reusable_collection_name = stop_before_indexing
+            params = {
+                "template_id": "agentic_graph_rag",
+                AI4RAGParamNames.FOUNDATION_MODEL: foundation_model,
+                AI4RAGParamNames.EMBEDDING_MODEL: embedding_model,
+                AI4RAGParamNames.CHUNKING_METHOD: "recursive",
+                AI4RAGParamNames.CHUNK_SIZE: 1024,
+                AI4RAGParamNames.CHUNK_OVERLAP: 0,
+                AI4RAGParamNames.RETRIEVAL_METHOD: "simple",
+                AI4RAGParamNames.WINDOW_SIZE: 0,
+                AI4RAGParamNames.NUMBER_OF_CHUNKS: 3,
+                AI4RAGParamNames.SEARCH_MODE: "graph",
+                AI4RAGParamNames.RANKER_STRATEGY: "",
+                AI4RAGParamNames.RANKER_K: 0,
+                AI4RAGParamNames.RANKER_ALPHA: 1,
+            }
+            with pytest.raises(_StopBeforeIndexing):
+                experiment.run_single_evaluation(params)
+
+        capture(None)
+        capture({"mode": "constrained"})
+        capture(
+            {
+                "mode": "constrained",
+                "max_completion_tokens": 1024,
+                "response_format": "json_schema",
+                "max_skipped_chunks": 0,
+                "partial_failure_policy": "degrade",
+                "fail_on_empty_kg": True,
+                "node_labels": list(DEFAULT_KG_NODE_LABELS),
+                "relationship_types": list(DEFAULT_KG_RELATIONSHIP_TYPES),
+            }
+        )
+
+        assert captured_configs[0] == captured_configs[1] == captured_configs[2]
 
     def test_pattern_omits_graph_extraction_settings_for_non_neo4j_store(self):
         experiment = _build_experiment()

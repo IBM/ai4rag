@@ -28,13 +28,17 @@ from ai4rag.rag.embedding.base_model import BaseEmbeddingModel
 from ai4rag.rag.foundation_models.base_model import BaseFoundationModel
 from ai4rag.rag.vector_store.base_vector_store import BaseVectorStore
 from ai4rag.rag.vector_store.config import Neo4jConfig
-from ai4rag.rag.vector_store.neo4j_utils import (
-    DEFAULT_KG_EXTRACTION_CONCURRENCY,
+from ai4rag.rag.vector_store.neo4j_schema import (
     KG_EXTRACTION_JSON_OBJECT_RESPONSE_FORMAT,
     KG_MAX_DESCRIPTION_WORDS,
     KG_MAX_ENTITIES_PER_CHUNK,
     KG_MAX_RELATIONSHIPS_PER_CHUNK,
     Neo4jGraphSchema,
+    describe_kg_taxonomy,
+    kg_extraction_json_schema_response_format,
+)
+from ai4rag.rag.vector_store.neo4j_utils import (
+    DEFAULT_KG_EXTRACTION_CONCURRENCY,
     _build_graph_retrieval_query,
     _CanonicalKGWriter,
     _collection_vector_index_name,
@@ -42,9 +46,7 @@ from ai4rag.rag.vector_store.neo4j_utils import (
     _LLMAdapter,
     _validate_kg_extraction_config,
     _validate_neo4j_search_params,
-    describe_kg_taxonomy,
     is_rate_limit_llm_error,
-    kg_extraction_json_schema_response_format,
 )
 from ai4rag.rag.vector_store.utils import (
     iter_unique_chunks,
@@ -647,10 +649,15 @@ class Neo4jGraphStore(BaseVectorStore):
             max_relationships = self._kg_extraction_config["max_relationships_per_chunk"]
         payload = [{"chunk_id": chunk.chunk_id, "text": chunk.text} for chunk in chunks]
         # Examples must only use names from the configured taxonomy, or the model
-        # may copy a label the endpoint would then reject.
-        ordered_labels = [label for label in ("Person", "Product") if label in node_labels]
-        ordered_labels += [label for label in node_labels if label not in ordered_labels]
-        example_labels = tuple((ordered_labels + ordered_labels + ["Person", "Product"])[:2])
+        # may copy a label the endpoint would then reject. Free mode has no
+        # taxonomy, so any label is allowed; otherwise prefer two distinct
+        # configured labels and repeat a lone one (never invent an off-list one).
+        if node_labels:
+            ordered_labels = [label for label in ("Person", "Product") if label in node_labels]
+            ordered_labels += [label for label in node_labels if label not in ordered_labels]
+            example_labels = tuple((ordered_labels + ordered_labels)[:2])
+        else:
+            example_labels = ("Person", "Product")
         if "CREATED_BY" in relationship_types:
             example_type = "CREATED_BY"
         elif relationship_types:

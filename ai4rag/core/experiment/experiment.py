@@ -56,7 +56,7 @@ from ai4rag.rag.vector_store.config import BaseVectorStoreConfig, PGVectorConfig
 from ai4rag.rag.vector_store.get_vector_store import get_vector_store
 from ai4rag.rag.vector_store.neo4j import Neo4jGraphRetrievalConfig
 from ai4rag.rag.vector_store.neo4j_utils import (
-    DEFAULT_KG_EXTRACTION_MAX_COMPLETION_TOKENS,
+    _validate_kg_extraction_config,
     content_kg_extraction_config,
 )
 from ai4rag.search_space.src.parameter import Parameter
@@ -457,18 +457,20 @@ class AI4RAGExperiment:
         # and extraction settings, so they must participate in the collection
         # reuse key as well.
         if self.vector_store_config.provider == "neo4j":
-            kg_extraction_config = self.kg_extraction_config or {"mode": "constrained"}
+            # Canonicalize exactly as the store will (defaults applied, taxonomy
+            # coerced to tuples) so equivalent configs such as ``None``, a bare
+            # ``{"mode": "constrained"}`` and an explicit-defaults dict all map to
+            # the same reuse key instead of triggering a needless re-index.
+            extraction_config = _validate_kg_extraction_config(self.kg_extraction_config)
             indexing_params["knowledge_graph"] = {
                 "model_id": foundation_model.model_id,
                 "model_params": {
                     "temperature": foundation_model.params.temperature,
-                    "max_completion_tokens": kg_extraction_config.get(
-                        "max_completion_tokens", DEFAULT_KG_EXTRACTION_MAX_COMPLETION_TOKENS
-                    ),
+                    "max_completion_tokens": extraction_config["max_completion_tokens"],
                 },
                 # Execution-only knobs (concurrency, retries, breaker) never
                 # change the extracted graph, so they stay out of the reuse key.
-                "extraction_config": content_kg_extraction_config(kg_extraction_config),
+                "extraction_config": content_kg_extraction_config(extraction_config),
             }
 
         logger.info("Using indexing params: %s", indexing_params)
