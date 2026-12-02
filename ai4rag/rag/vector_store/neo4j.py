@@ -255,19 +255,6 @@ class Neo4jGraphStore(BaseVectorStore):
                 return
             started_at = perf_counter()
             with self._driver.session(database=self._config.database) as session:
-                # Collections written by earlier ai4rag versions did not put
-                # collection on Document nodes. Backfill before adding the
-                # composite constraints, so re-indexing remains idempotent.
-                session.run(
-                    f"MATCH (d:`{self._collection_name}`:{_SCHEMA.DOCUMENT_LABEL}) "
-                    f"WHERE d.{_SCHEMA.COLLECTION} IS NULL SET d.{_SCHEMA.COLLECTION} = $col",
-                    col=self._collection_name,
-                ).consume()
-                session.run(
-                    f"MATCH (c:`{self._collection_name}`:{_SCHEMA.CHUNK_LABEL}) "
-                    f"WHERE c.{_SCHEMA.COLLECTION} IS NULL SET c.{_SCHEMA.COLLECTION} = $col",
-                    col=self._collection_name,
-                ).consume()
                 session.run(
                     "CREATE CONSTRAINT ai4rag_chunk_collection_id IF NOT EXISTS "
                     "FOR (c:Chunk) REQUIRE (c.collection, c.id) IS UNIQUE"
