@@ -232,7 +232,7 @@ def _kg_relationship_schema(relationship_types: Sequence[str] | None = None) -> 
     }
 
 
-def _kg_batch_arguments_schema(
+def _kg_extraction_arguments_schema(
     node_labels: Sequence[str] | None = None,
     relationship_types: Sequence[str] | None = None,
 ) -> dict[str, Any]:
@@ -261,7 +261,7 @@ def _kg_batch_arguments_schema(
     }
 
 
-def kg_batch_json_schema_response_format(config: Mapping[str, Any] | None = None) -> dict[str, Any]:
+def kg_extraction_json_schema_response_format(config: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Return the strict structured-output contract for an extraction *config*.
 
     In constrained mode the label and relationship-type ``enum`` lists mirror
@@ -278,15 +278,15 @@ def kg_batch_json_schema_response_format(config: Mapping[str, Any] | None = None
     return {
         "type": "json_schema",
         "json_schema": {
-            "name": "kg_batch",
+            "name": "kg_extraction",
             "strict": True,
-            "schema": _kg_batch_arguments_schema(node_labels, relationship_types),
+            "schema": _kg_extraction_arguments_schema(node_labels, relationship_types),
         },
     }
 
 
-KG_BATCH_RESPONSE_FORMAT = {"type": "json_object"}
-KG_BATCH_JSON_SCHEMA_RESPONSE_FORMAT = kg_batch_json_schema_response_format()
+KG_EXTRACTION_JSON_OBJECT_RESPONSE_FORMAT = {"type": "json_object"}
+KG_EXTRACTION_JSON_SCHEMA_RESPONSE_FORMAT = kg_extraction_json_schema_response_format()
 _KG_RESPONSE_FORMATS = frozenset({"json_object", "json_schema"})
 
 # GraphRAG's lexical nodes are temporary: _CanonicalKGWriter discards them in

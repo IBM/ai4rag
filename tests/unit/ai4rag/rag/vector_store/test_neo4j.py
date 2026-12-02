@@ -36,8 +36,8 @@ from ai4rag.rag.vector_store.neo4j_utils import (
     DEFAULT_KG_NODE_LABELS,
     DEFAULT_KG_RATE_LIMIT_BREAKER_THRESHOLD,
     DEFAULT_KG_RELATIONSHIP_TYPES,
-    KG_BATCH_JSON_SCHEMA_RESPONSE_FORMAT,
-    KG_BATCH_RESPONSE_FORMAT,
+    KG_EXTRACTION_JSON_OBJECT_RESPONSE_FORMAT,
+    KG_EXTRACTION_JSON_SCHEMA_RESPONSE_FORMAT,
     KG_LLM_RETRY_MAX_BACKOFF_SECONDS,
     KG_MAX_ENTITIES_PER_CHUNK,
     KG_MAX_RELATIONSHIPS_PER_CHUNK,
@@ -52,7 +52,7 @@ from ai4rag.rag.vector_store.neo4j_utils import (
     describe_kg_taxonomy,
     is_rate_limit_llm_error,
     is_retryable_llm_error,
-    kg_batch_json_schema_response_format,
+    kg_extraction_json_schema_response_format,
     kg_retry_delay_seconds,
 )
 
@@ -83,8 +83,8 @@ def neo4j_config():
 
 
 @pytest.fixture(autouse=True)
-def mock_batched_kg_requests():
-    """Avoid external model calls while preserving the batch response contract."""
+def mock_kg_extraction_requests():
+    """Avoid external model calls while preserving the extraction response contract."""
 
     async def respond(_, prompt, _completion_limit):
         payload = json.loads(prompt.rsplit("Input chunks:\n", maxsplit=1)[1])
@@ -135,12 +135,12 @@ def test_llm_adapter_requests_a_json_object_response():
     model = MagicMock(model_id="test-model")
     model.chat.return_value = [{"role": "assistant", "content": '{"chunks": []}'}]
 
-    _LLMAdapter(model, response_format=KG_BATCH_RESPONSE_FORMAT).invoke(
+    _LLMAdapter(model, response_format=KG_EXTRACTION_JSON_OBJECT_RESPONSE_FORMAT).invoke(
         [{"role": "user", "content": "Extract entities."}]
     )
 
     model.chat.assert_called_once_with(
-        [{"role": "user", "content": "Extract entities."}], response_format=KG_BATCH_RESPONSE_FORMAT
+        [{"role": "user", "content": "Extract entities."}], response_format=KG_EXTRACTION_JSON_OBJECT_RESPONSE_FORMAT
     )
 
 
@@ -151,7 +151,7 @@ def test_llm_adapter_logs_the_kg_response_stop_reason(caplog):
     ]
 
     with caplog.at_level(logging.INFO):
-        _LLMAdapter(model, response_format=KG_BATCH_RESPONSE_FORMAT).invoke(
+        _LLMAdapter(model, response_format=KG_EXTRACTION_JSON_OBJECT_RESPONSE_FORMAT).invoke(
             [{"role": "user", "content": "Extract entities."}]
         )
 
@@ -179,7 +179,7 @@ def test_llm_adapter_repairs_a_valid_json_object_with_a_short_preamble():
     model = MagicMock(model_id="test-model")
     model.chat.return_value = [{"role": "assistant", "content": 'Result: {"chunks": []}'}]
 
-    response = _LLMAdapter(model, response_format=KG_BATCH_RESPONSE_FORMAT).invoke(
+    response = _LLMAdapter(model, response_format=KG_EXTRACTION_JSON_OBJECT_RESPONSE_FORMAT).invoke(
         [{"role": "user", "content": "Extract entities."}]
     )
 
@@ -455,9 +455,9 @@ class TestKGExtractionConfig:
             {"node_labels": ["Person", "Software"], "relationship_types": ["MAINTAINED_BY"]}
         )
 
-        chunk_schema = kg_batch_json_schema_response_format(config)["json_schema"]["schema"]["properties"]["chunks"][
-            "items"
-        ]
+        chunk_schema = kg_extraction_json_schema_response_format(config)["json_schema"]["schema"]["properties"][
+            "chunks"
+        ]["items"]
 
         assert chunk_schema["properties"]["nodes"]["items"]["properties"]["label"]["enum"] == [
             "Person",
@@ -470,9 +470,9 @@ class TestKGExtractionConfig:
             {"mode": "free", "max_entities_per_chunk": 5, "max_relationships_per_chunk": 5}
         )
 
-        chunk_schema = kg_batch_json_schema_response_format(config)["json_schema"]["schema"]["properties"]["chunks"][
-            "items"
-        ]
+        chunk_schema = kg_extraction_json_schema_response_format(config)["json_schema"]["schema"]["properties"][
+            "chunks"
+        ]["items"]
 
         assert "enum" not in chunk_schema["properties"]["nodes"]["items"]["properties"]["label"]
         assert "enum" not in chunk_schema["properties"]["relationships"]["items"]["properties"]["type"]
@@ -502,7 +502,7 @@ class TestKGExtractionConfig:
 
 def test_json_schema_response_format_requires_every_field():
     """Structured output must be strict so the endpoint enforces the payload."""
-    schema = KG_BATCH_JSON_SCHEMA_RESPONSE_FORMAT["json_schema"]
+    schema = KG_EXTRACTION_JSON_SCHEMA_RESPONSE_FORMAT["json_schema"]
     assert schema["strict"] is True
     chunk_schema = schema["schema"]["properties"]["chunks"]["items"]
     assert schema["schema"]["required"] == ["chunks"]
@@ -776,7 +776,7 @@ class TestAddDocuments:
         """Few-shot examples specify both populated and empty chunk output."""
         store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
 
-        prompt = store._build_kg_batch_prompt(self._make_chunks(1))
+        prompt = store._build_kg_extraction_prompt(self._make_chunks(1))
 
         assert "Examples (format only; do not copy their facts or IDs):" in prompt
         assert '"chunk_id":"example-relationship"' in prompt
@@ -799,7 +799,7 @@ class TestAddDocuments:
         text = "A long canonical chunk. " * 200
         chunk = AI4RAGChunk(text=text, metadata={"document_id": "document.md"})
 
-        prompt = store._build_kg_batch_prompt([chunk])
+        prompt = store._build_kg_extraction_prompt([chunk])
         assert "at most 5 entities and at most 5 relationships" in prompt
         assert f"at most {KG_MAX_ENTITIES_PER_CHUNK} entities" in prompt
         assert f"{KG_MAX_RELATIONSHIPS_PER_CHUNK} relationships" in prompt
@@ -810,7 +810,7 @@ class TestAddDocuments:
         ]
 
     def test_kg_response_uses_maas_compatible_json_object_mode(self, _mock_driver_cls):
-        assert KG_BATCH_RESPONSE_FORMAT == {"type": "json_object"}
+        assert KG_EXTRACTION_JSON_OBJECT_RESPONSE_FORMAT == {"type": "json_object"}
 
     def test_free_mode_prompt_honors_configured_graph_limits(self, mock_driver_cls, mock_embedding, neo4j_config):
         store = Neo4jGraphStore(
@@ -820,7 +820,7 @@ class TestAddDocuments:
             kg_extraction_config={"mode": "free", "max_entities_per_chunk": 9, "max_relationships_per_chunk": 11},
         )
 
-        prompt = store._build_kg_batch_prompt(self._make_chunks(1))
+        prompt = store._build_kg_extraction_prompt(self._make_chunks(1))
 
         assert "at most 9 entities and at most 11 relationships" in prompt
 
@@ -968,7 +968,7 @@ class TestAddDocuments:
         with patch("ai4rag.rag.vector_store.neo4j._LLMAdapter", RecordingAdapter):
             store._run_kg_pipeline(self._make_chunks(2), MagicMock(), perform_entity_resolution=False)
 
-        assert captured["response_format"] == KG_BATCH_JSON_SCHEMA_RESPONSE_FORMAT
+        assert captured["response_format"] == KG_EXTRACTION_JSON_SCHEMA_RESPONSE_FORMAT
 
     def test_kg_pipeline_supports_the_json_object_fallback(self, mock_driver_cls, mock_embedding, neo4j_config):
         store = Neo4jGraphStore(
@@ -987,17 +987,20 @@ class TestAddDocuments:
         with patch("ai4rag.rag.vector_store.neo4j._LLMAdapter", RecordingAdapter):
             store._run_kg_pipeline(self._make_chunks(1), MagicMock(), perform_entity_resolution=False)
 
-        assert captured["response_format"] == KG_BATCH_RESPONSE_FORMAT
+        assert captured["response_format"] == KG_EXTRACTION_JSON_OBJECT_RESPONSE_FORMAT
 
-    def test_kg_batch_prompt_includes_the_required_json_contract(self, mock_driver_cls, mock_embedding, neo4j_config):
+    def test_kg_extraction_prompt_includes_the_required_json_contract(
+        self, mock_driver_cls, mock_embedding, neo4j_config
+    ):
         store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
 
-        prompt = store._build_kg_batch_prompt(self._make_chunks(1))
+        prompt = store._build_kg_extraction_prompt(self._make_chunks(1))
 
         assert "Return only this JSON object" in prompt
         assert "Examples (format only" in prompt
+        assert "Return exactly one entry per input chunk_id" in prompt
 
-    def test_kg_batch_prompt_uses_the_configured_taxonomy(self, mock_driver_cls, mock_embedding, neo4j_config):
+    def test_kg_extraction_prompt_uses_the_configured_taxonomy(self, mock_driver_cls, mock_embedding, neo4j_config):
         """Custom labels must appear in the prompt and in the format example."""
         store = Neo4jGraphStore(
             mock_embedding,
@@ -1009,17 +1012,19 @@ class TestAddDocuments:
             },
         )
 
-        prompt = store._build_kg_batch_prompt(self._make_chunks(1))
+        prompt = store._build_kg_extraction_prompt(self._make_chunks(1))
 
         assert "Node labels: Software, Team" in prompt
         assert '"label":"Software"' in prompt
         assert '"label":"Team"' in prompt
         assert '"type":"MAINTAINED_BY"' in prompt
 
-    def test_kg_batch_prompt_explains_the_default_taxonomy_types(self, mock_driver_cls, mock_embedding, neo4j_config):
+    def test_kg_extraction_prompt_explains_the_default_taxonomy_types(
+        self, mock_driver_cls, mock_embedding, neo4j_config
+    ):
         store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
 
-        prompt = store._build_kg_batch_prompt(self._make_chunks(1))
+        prompt = store._build_kg_extraction_prompt(self._make_chunks(1))
 
         assert 'read as "A TYPE B"' in prompt
         assert "PART_OF (A is a component of B)" in prompt

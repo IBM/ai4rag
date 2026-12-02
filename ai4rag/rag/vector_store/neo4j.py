@@ -30,7 +30,7 @@ from ai4rag.rag.vector_store.base_vector_store import BaseVectorStore
 from ai4rag.rag.vector_store.config import Neo4jConfig
 from ai4rag.rag.vector_store.neo4j_utils import (
     DEFAULT_KG_EXTRACTION_CONCURRENCY,
-    KG_BATCH_RESPONSE_FORMAT,
+    KG_EXTRACTION_JSON_OBJECT_RESPONSE_FORMAT,
     KG_MAX_DESCRIPTION_WORDS,
     KG_MAX_ENTITIES_PER_CHUNK,
     KG_MAX_RELATIONSHIPS_PER_CHUNK,
@@ -44,7 +44,7 @@ from ai4rag.rag.vector_store.neo4j_utils import (
     _validate_neo4j_search_params,
     describe_kg_taxonomy,
     is_rate_limit_llm_error,
-    kg_batch_json_schema_response_format,
+    kg_extraction_json_schema_response_format,
 )
 from ai4rag.rag.vector_store.utils import (
     iter_unique_chunks,
@@ -85,7 +85,7 @@ _CUSTOM_CA_URI_SCHEMES = {"neo4j+s": "neo4j", "bolt+s": "bolt"}
 
 
 class _KGResponseFormatError(ValueError):
-    """An LLM response could not be decoded as the requested KG batch schema."""
+    """An LLM response could not be decoded as the requested KG extraction schema."""
 
 
 class _KGExtractionDegradedError(RuntimeError):
@@ -444,9 +444,9 @@ class Neo4jGraphStore(BaseVectorStore):
         kg_writer = _CanonicalKGWriter(self._driver, self._config.database, self._collection_name)
         recording_mode = self._kg_extraction_config["response_format"]
         response_format = (
-            kg_batch_json_schema_response_format(self._kg_extraction_config)
+            kg_extraction_json_schema_response_format(self._kg_extraction_config)
             if recording_mode == "json_schema"
-            else KG_BATCH_RESPONSE_FORMAT
+            else KG_EXTRACTION_JSON_OBJECT_RESPONSE_FORMAT
         )
         llm = _LLMAdapter(
             model,
@@ -503,7 +503,7 @@ class Neo4jGraphStore(BaseVectorStore):
                     if rate_limit_breaker.is_set():
                         raise _abort_error()
                     return await llm.ainvoke_with_completion_limit(
-                        self._build_kg_batch_prompt([chunk]), self._kg_extraction_config["max_completion_tokens"]
+                        self._build_kg_extraction_prompt([chunk]), self._kg_extraction_config["max_completion_tokens"]
                     )
 
             async def _process_chunk(chunk: AI4RAGChunk) -> None:
@@ -511,7 +511,7 @@ class Neo4jGraphStore(BaseVectorStore):
                 try:
                     response = await _request(chunk)
                     await _record_success()
-                    graphs, missing = self._parse_kg_batch_response(response.content, [chunk], on_error)
+                    graphs, missing = self._parse_kg_extraction_response(response.content, [chunk], on_error)
                     async with extracted_graphs_lock:
                         extracted_graphs.extend((item.chunk_id, graph) for item, graph in graphs)
                     if missing:
@@ -631,7 +631,7 @@ class Neo4jGraphStore(BaseVectorStore):
             self._collection_name,
         )
 
-    def _build_kg_batch_prompt(self, chunks: list[AI4RAGChunk]) -> str:
+    def _build_kg_extraction_prompt(self, chunks: list[AI4RAGChunk]) -> str:
         """Build the strict, provenance-preserving extraction request."""
         node_labels: tuple[str, ...] = ()
         relationship_types: tuple[str, ...] = ()
@@ -662,7 +662,8 @@ class Neo4jGraphStore(BaseVectorStore):
             + '{"chunks":[{"chunk_id":"input chunk ID","nodes":[{"id":"local ID","label":"type",'
             + '"properties":{"name":"entity name"}}],"relationships":[{"start_node_id":"local ID",'
             + '"end_node_id":"local ID","type":"RELATIONSHIP"}]}]}\n'
-            + "Every input chunk_id must appear exactly once, including chunks with no entities (empty arrays).\n"
+            + "Return exactly one entry per input chunk_id: copy each id verbatim, never invent or repeat one, "
+            + "and use empty nodes/relationships arrays for chunks without entities.\n"
             + "Examples (format only; do not copy their facts or IDs):\n"
             + 'Input: [{"chunk_id":"example-relationship","text":"Ada created Atlas."}]\n'
             + 'Output: {"chunks":[{"chunk_id":"example-relationship","nodes":['
@@ -687,10 +688,10 @@ class Neo4jGraphStore(BaseVectorStore):
         )
 
     @staticmethod
-    def _parse_kg_batch_response(
+    def _parse_kg_extraction_response(
         content: str, chunks: list[AI4RAGChunk], on_error: str
     ) -> tuple[list[tuple[AI4RAGChunk, Neo4jGraph]], list[AI4RAGChunk]]:
-        """Validate a batched result and return successful graphs plus chunks requiring retry."""
+        """Validate one extraction response and return successful graphs plus chunks that are still missing."""
         chunk_by_id = {chunk.chunk_id: chunk for chunk in chunks}
         try:
             result = json.loads(content)
@@ -698,7 +699,7 @@ class Neo4jGraphStore(BaseVectorStore):
             if not isinstance(entries, list):
                 raise ValueError("chunks must be a list")
         except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
-            raise _KGResponseFormatError("KG batch LLM response is not valid JSON with a chunks array.") from exc
+            raise _KGResponseFormatError("KG extraction response is not valid JSON with a chunks array.") from exc
 
         graphs: list[tuple[AI4RAGChunk, Neo4jGraph]] = []
         seen_ids: set[str] = set()
@@ -715,13 +716,13 @@ class Neo4jGraphStore(BaseVectorStore):
             except ValueError:
                 if on_error == "RAISE":
                     raise
-                logger.error("KG batch LLM response has improper graph format for one chunk.")
+                logger.error("KG extraction response has improper graph format for one chunk.")
                 continue
             seen_ids.add(chunk_id)
             graphs.append((chunk_by_id[chunk_id], graph))
         missing = [chunk for chunk in chunks if chunk.chunk_id not in seen_ids]
         if missing:
-            logger.warning("KG batch LLM response omitted or invalidated %d requested chunks.", len(missing))
+            logger.warning("KG extraction response omitted or invalidated %d requested chunks.", len(missing))
         return graphs, missing
 
     def _upsert_doc_groups(self, doc_groups: list[tuple[str, list[tuple[AI4RAGChunk, list[float]]]]]) -> None:
