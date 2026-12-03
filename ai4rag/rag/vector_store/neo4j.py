@@ -54,7 +54,7 @@ from ai4rag.rag.vector_store.utils import (
     resolve_embedding_dimension,
 )
 
-__all__ = ["Neo4jGraphRetrievalConfig", "Neo4jGraphStore", "Neo4jMemoryError"]
+__all__ = ["Neo4jGraphRetrievalConfig", "Neo4jGraphStore", "Neo4jMemoryError", "is_kg_extraction_degraded_error"]
 
 _SCHEMA = Neo4jGraphSchema
 
@@ -92,7 +92,8 @@ def _kg_prompt_chunk_id(index: int) -> str:
     Extraction sends one chunk per request. Asking the model to copy a
     64-character SHA-256 id makes an occasional transcription error enough to
     discard an otherwise good extraction, so the prompt carries a two-character
-    alias that the parser maps back to the canonical id locally.
+    alias; because there is only one chunk in the request, the parser attributes
+    the returned entry to it without comparing ids.
     """
     return f"c{index}"
 
@@ -107,6 +108,32 @@ class _KGExtractionDegradedError(RuntimeError):
 
 class _KGExtractionRateLimitedError(_KGExtractionDegradedError):
     """The endpoint rejected KG extraction requests until the breaker tripped."""
+
+
+def is_kg_extraction_degraded_error(error: BaseException) -> bool:
+    """Return whether *error* reports a degraded or aborted KG extraction.
+
+    KG extraction runs after canonical chunks are persisted, so the experiment
+    can still reuse the collection when this is the failure that aborted
+    indexing. Walks the cause/context/``AI4RAGError.exception`` chain because
+    the store's exception is wrapped in ``IndexingError``.
+    """
+    seen: set[int] = set()
+    pending: list[BaseException] = [error]
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, _KGExtractionDegradedError):
+            return True
+        for candidate in (current.__cause__, current.__context__):
+            if candidate is not None:
+                pending.append(candidate)
+        wrapped = getattr(current, "exception", None)
+        if isinstance(wrapped, BaseException):
+            pending.append(wrapped)
+    return False
 
 
 class Neo4jMemoryError(RuntimeError):
@@ -404,7 +431,6 @@ class Neo4jGraphStore(BaseVectorStore):
             perf_counter() - started_at,
             self._collection_name,
         )
-
         # Building HNSW from the completed chunk set is substantially faster
         # than maintaining it incrementally while each chunk is written.  Do
         # not wait here: KG extraction can proceed while Neo4j populates it;
@@ -526,24 +552,22 @@ class Neo4jGraphStore(BaseVectorStore):
                 try:
                     response = await _request(chunk)
                     await _record_success()
-                    graphs, missing = self._parse_kg_extraction_response(response.content, [chunk], on_error)
-                    if missing and not graphs:
-                        # One chunk per request: a valid response without an entry
-                        # means the model found no entities in that chunk. That is
-                        # a normal extraction result, not a failure, so record an
-                        # entity-free graph and keep the chunk.
+                    graph = self._parse_kg_extraction_response(response.content, on_error)
+                    if graph is None:
+                        # The response had no usable entry. For a one-chunk
+                        # request that means the model found no entities, which
+                        # is a normal result, so record an entity-free graph and
+                        # keep the chunk.
                         logger.info(
                             "KG extraction found no entities for the requested chunk (collection=%s, chunk_id=%s).",
                             self._collection_name,
                             chunk.chunk_id,
                         )
-                        graphs, missing = [(chunk, Neo4jGraph(nodes=[], relationships=[]))], []
+                        graph = Neo4jGraph(nodes=[], relationships=[])
                         async with extracted_graphs_lock:
                             empty_response_chunks += 1
                     async with extracted_graphs_lock:
-                        extracted_graphs.extend((item.chunk_id, graph) for item, graph in graphs)
-                    if missing:
-                        raise _KGResponseFormatError("KG LLM response omitted or invalidated the requested chunk.")
+                        extracted_graphs.append((chunk.chunk_id, graph))
                     return
                 except _KGResponseFormatError as exc:
                     if on_error == "RAISE":
@@ -729,14 +753,14 @@ class Neo4jGraphStore(BaseVectorStore):
         )
 
     @staticmethod
-    def _parse_kg_extraction_response(
-        content: str, chunks: list[AI4RAGChunk], on_error: str
-    ) -> tuple[list[tuple[AI4RAGChunk, Neo4jGraph]], list[AI4RAGChunk]]:
-        """Validate one extraction response and return successful graphs plus chunks that are still missing."""
-        # Accept both the short prompt alias and the canonical id a model may echo
-        # back in ``json_object`` mode.
-        chunk_by_id = {_kg_prompt_chunk_id(index): chunk for index, chunk in enumerate(chunks)}
-        chunk_by_id.update({chunk.chunk_id: chunk for chunk in chunks})
+    def _parse_kg_extraction_response(content: str, on_error: str) -> Neo4jGraph | None:
+        """Validate the extraction response for the single chunk sent in the request.
+
+        Extraction sends exactly one chunk per request, so the first usable
+        entry belongs to that chunk regardless of which id (if any) the model
+        echoed back. Returns ``None`` when no entry is usable, which the caller
+        treats as an entity-free chunk.
+        """
         try:
             result = json.loads(content)
             entries = result["chunks"]
@@ -745,37 +769,18 @@ class Neo4jGraphStore(BaseVectorStore):
         except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
             raise _KGResponseFormatError("KG extraction response is not valid JSON with a chunks array.") from exc
 
-        graphs: list[tuple[AI4RAGChunk, Neo4jGraph]] = []
-        seen_ids: set[str] = set()
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
-            raw_chunk_id = entry.get("chunk_id")
-            requested = chunk_by_id.get(raw_chunk_id) if isinstance(raw_chunk_id, str) else None
-            if requested is None and len(chunks) == 1:
-                # The request carried exactly one chunk, so the answer belongs to
-                # it even when the model echoed a mangled or invented id.
-                requested = chunks[0]
-            if requested is None or requested.chunk_id in seen_ids:
-                continue
             try:
-                graph = Neo4jGraph.model_validate(
+                return Neo4jGraph.model_validate(
                     {"nodes": entry.get("nodes", []), "relationships": entry.get("relationships", [])}
                 )
             except ValueError:
                 if on_error == "RAISE":
                     raise
                 logger.error("KG extraction response has improper graph format for one chunk.")
-                continue
-            seen_ids.add(requested.chunk_id)
-            graphs.append((requested, graph))
-        missing = [chunk for chunk in chunks if chunk.chunk_id not in seen_ids]
-        if missing and len(chunks) > 1:
-            # Single-chunk requests are resolved by the caller, which treats a
-            # valid answer without an entry as an entity-free chunk rather than
-            # an omission, so only multi-chunk omissions are real warnings.
-            logger.warning("KG extraction response omitted or invalidated %d requested chunks.", len(missing))
-        return graphs, missing
+        return None
 
     def _upsert_doc_groups(self, doc_groups: list[tuple[str, list[tuple[AI4RAGChunk, list[float]]]]]) -> None:
         with self._driver.session(database=self._config.database) as session:

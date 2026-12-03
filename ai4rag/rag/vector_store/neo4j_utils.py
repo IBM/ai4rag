@@ -632,7 +632,9 @@ class _CanonicalKGWriter:
                 node_rows.append(
                     {
                         "key": key_by_id[node.id],
-                        "labels": [node.label, _SCHEMA.ENTITY_LABEL],
+                        # A model may emit ``__Entity__`` itself; deduplicate so the
+                        # merge does not receive the label twice.
+                        "labels": list(dict.fromkeys((node.label, _SCHEMA.ENTITY_LABEL))),
                         "properties": node.properties,
                         "chunk_id": chunk_id,
                     }
@@ -646,6 +648,11 @@ class _CanonicalKGWriter:
                 }
                 for relationship in graph.relationships
                 if relationship.start_node_id in key_by_id and relationship.end_node_id in key_by_id
+                # From-scratch ai4rag relation types carry schema semantics
+                # (FROM_CHUNK provenance, CONTAINS ownership). A free-mode model
+                # that reuses one of those names would corrupt traversal, so
+                # drop the edge instead of writing it.
+                and relationship.type not in _RESERVED_KG_RELATIONSHIP_TYPES
             )
 
         node_rows = self._dedupe_nodes(node_rows)

@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pytest
 
-from ai4rag.core.experiment.exception_handler import EvaluationError
+from ai4rag.core.experiment.exception_handler import EvaluationError, IndexingError
 from ai4rag.core.experiment.experiment import AI4RAGExperiment
 from ai4rag.core.experiment.results import EvaluationResult
 from ai4rag.core.experiment.utils import merge_evaluation_results
@@ -25,6 +25,7 @@ from ai4rag.evaluator.llmaj_evaluator import LLMaJEvaluator
 from ai4rag.evaluator.metric import Metrics, RAGMetric
 from ai4rag.evaluator.unitxt_evaluator import UnitxtEvaluator
 from ai4rag.rag.vector_store.config import MilvusLiteConfig
+from ai4rag.rag.vector_store.neo4j import _KGExtractionDegradedError
 from ai4rag.rag.vector_store.neo4j_schema import (
     DEFAULT_KG_NODE_LABELS,
     DEFAULT_KG_RELATIONSHIP_TYPES,
@@ -535,6 +536,42 @@ class TestIndexRegistrationBeforeGeneration:
             if "Using index" in call.kwargs.get("message", "")
         ]
         assert reused == ["Using index ai4rag_built."]
+
+    def test_failed_indexing_keeps_persisted_chunks_reusable(self, mocker):
+        """A degraded KG extraction must not force a rebuild of the chunks."""
+        experiment = _build_experiment()
+        store = MagicMock()
+        store.collection_name = "ai4rag_partial"
+        store.__enter__.return_value = store
+        mocker.patch("ai4rag.core.experiment.experiment.get_vector_store", return_value=store)
+        mocker.patch.object(
+            experiment,
+            "_ensure_index",
+            side_effect=IndexingError(_KGExtractionDegradedError("kg degraded"), "ai4rag_partial", "embedding"),
+        )
+
+        with pytest.raises(IndexingError):
+            experiment.run_single_evaluation(self._params())
+
+        assert experiment.results.collection_names == ["ai4rag_partial"]
+
+    def test_failed_indexing_before_chunks_persisted_is_not_reused(self, mocker):
+        """A non-KG indexing failure must not advertise a possibly empty collection."""
+        experiment = _build_experiment()
+        store = MagicMock()
+        store.collection_name = "ai4rag_empty"
+        store.__enter__.return_value = store
+        mocker.patch("ai4rag.core.experiment.experiment.get_vector_store", return_value=store)
+        mocker.patch.object(
+            experiment,
+            "_ensure_index",
+            side_effect=IndexingError(RuntimeError("embedding failed"), "ai4rag_empty", "embedding"),
+        )
+
+        with pytest.raises(IndexingError):
+            experiment.run_single_evaluation(self._params())
+
+        assert experiment.results.collection_names == []
 
 
 class TestEvaluatorsSetter:

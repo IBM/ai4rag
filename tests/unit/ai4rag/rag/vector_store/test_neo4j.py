@@ -26,10 +26,12 @@ from ai4rag.rag.vector_store.neo4j import (
     Neo4jMemoryError,
     _KGExtractionDegradedError,
     _KGExtractionRateLimitedError,
+    is_kg_extraction_degraded_error,
 )
 from ai4rag.rag.vector_store.neo4j_schema import KG_MAX_ID_CHARS, KG_MAX_NAME_CHARS
 from ai4rag.rag.vector_store.neo4j_utils import (
     _KG_LEXICAL_GRAPH_CONFIG,
+    _RESERVED_KG_RELATIONSHIP_TYPES,
     DEFAULT_KG_EXTRACTION_CONCURRENCY,
     DEFAULT_KG_LLM_MAX_RETRIES,
     DEFAULT_KG_LLM_RETRY_BASE_SECONDS,
@@ -1273,6 +1275,17 @@ def _chat_choice(content: str = "{}", finish_reason: str = "stop") -> SimpleName
     return SimpleNamespace(finish_reason=finish_reason, message=SimpleNamespace(content=content))
 
 
+def test_is_kg_extraction_degraded_error_walks_the_wrapped_exception():
+    """A degraded KG failure stays detectable after IndexingError wraps it."""
+    original = _KGExtractionRateLimitedError("rate limited")
+    wrapper = RuntimeError("indexing failed")
+    wrapper.__cause__ = original
+
+    assert is_kg_extraction_degraded_error(original)
+    assert is_kg_extraction_degraded_error(wrapper)
+    assert not is_kg_extraction_degraded_error(RuntimeError("embedding failed"))
+
+
 # ---------------------------------------------------------------------------
 # KG extraction resilience
 # ---------------------------------------------------------------------------
@@ -1829,6 +1842,40 @@ def test_canonical_writer_keeps_lexical_labels_as_entity_names():
             "chunk_ids": ["c1"],
         }
     ]
+
+
+def test_canonical_writer_drops_reserved_relationship_types():
+    """A free-mode model must not hijack ai4rag's provenance/ownership edge types."""
+    driver = MagicMock()
+    writer = _make_canonical_writer(driver)
+    graph = Neo4jGraph(
+        nodes=[
+            Neo4jNode(id="a", label="Person", properties={"name": "Alice"}),
+            Neo4jNode(id="b", label="Organization", properties={"name": "Acme"}),
+        ],
+        relationships=[
+            Neo4jRelationship(start_node_id="a", end_node_id="b", type=reserved)
+            for reserved in sorted(_RESERVED_KG_RELATIONSHIP_TYPES)
+        ]
+        + [Neo4jRelationship(start_node_id="a", end_node_id="b", type="WORKS_AT")],
+    )
+
+    writer.write_graphs([("c1", graph)])
+
+    rows = _executed_rows(driver)
+    assert [row["type"] for row in rows["_write_relationship_batch_tx"]] == ["WORKS_AT"]
+
+
+def test_canonical_writer_does_not_duplicate_the_entity_label():
+    """A model that emits ``__Entity__`` itself must not double the label."""
+    driver = MagicMock()
+    writer = _make_canonical_writer(driver)
+    graph = Neo4jGraph(nodes=[Neo4jNode(id="a", label="__Entity__", properties={"name": "Alice"})])
+
+    writer.write_graphs([("c1", graph)])
+
+    node_rows = _executed_rows(driver)["_write_entity_batch_tx"]
+    assert node_rows[0]["labels"] == ["__Entity__"]
 
 
 def test_canonical_writer_deduplicates_entities_shared_by_chunks():
