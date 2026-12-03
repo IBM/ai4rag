@@ -43,6 +43,13 @@ KG_MAX_RELATIONSHIPS_PER_CHUNK = 5
 # Descriptions are optional and only used when the selected schema requires
 # them; keep them to a short phrase so the JSON stays compact.
 KG_MAX_DESCRIPTION_WORDS = 8
+# Upper bound on an entity name in characters. The prompt asks for at most
+# ``KG_MAX_DESCRIPTION_WORDS`` words; the schema bounds the raw string too so a
+# verbose model cannot inflate the response past the completion budget.
+KG_MAX_NAME_CHARS = 128
+# Upper bound on a model-invented local node id. Extraction prompts use short
+# ids (``n1``), so anything longer is runaway generation rather than data.
+KG_MAX_ID_CHARS = 64
 
 
 # Constrained-mode taxonomy. Both sets stay small, general, and mutually
@@ -160,6 +167,10 @@ def _kg_name_schema(values: Sequence[str] | None) -> dict[str, Any]:
     schema: dict[str, Any] = {"type": "string"}
     if values:
         schema["enum"] = list(values)
+    else:
+        # Free extraction invents its own names; bound them so a single label or
+        # relationship type cannot grow past the per-response completion budget.
+        schema["maxLength"] = KG_MAX_NAME_CHARS
     return schema
 
 
@@ -167,11 +178,11 @@ def _kg_node_schema(node_labels: Sequence[str] | None = None) -> dict[str, Any]:
     return {
         "type": "object",
         "properties": {
-            "id": {"type": "string"},
+            "id": {"type": "string", "maxLength": KG_MAX_ID_CHARS},
             "label": _kg_name_schema(node_labels),
             "properties": {
                 "type": "object",
-                "properties": {"name": {"type": "string"}},
+                "properties": {"name": {"type": "string", "maxLength": KG_MAX_NAME_CHARS}},
                 "required": ["name"],
                 "additionalProperties": False,
             },
@@ -185,8 +196,8 @@ def _kg_relationship_schema(relationship_types: Sequence[str] | None = None) -> 
     return {
         "type": "object",
         "properties": {
-            "start_node_id": {"type": "string"},
-            "end_node_id": {"type": "string"},
+            "start_node_id": {"type": "string", "maxLength": KG_MAX_ID_CHARS},
+            "end_node_id": {"type": "string", "maxLength": KG_MAX_ID_CHARS},
             "type": _kg_name_schema(relationship_types),
         },
         "required": ["start_node_id", "end_node_id", "type"],
@@ -197,7 +208,21 @@ def _kg_relationship_schema(relationship_types: Sequence[str] | None = None) -> 
 def _kg_extraction_arguments_schema(
     node_labels: Sequence[str] | None = None,
     relationship_types: Sequence[str] | None = None,
+    max_entities: int | None = None,
+    max_relationships: int | None = None,
 ) -> dict[str, Any]:
+    nodes_schema: dict[str, Any] = {"type": "array", "items": _kg_node_schema(node_labels)}
+    relationships_schema: dict[str, Any] = {
+        "type": "array",
+        "items": _kg_relationship_schema(relationship_types),
+    }
+    # Enforce the per-chunk caps in the schema itself, not only in the prompt:
+    # unambiguous array bounds stop guided decoding from legal but unbounded
+    # over-generation that otherwise exhausts the completion budget.
+    if max_entities is not None:
+        nodes_schema["maxItems"] = max_entities
+    if max_relationships is not None:
+        relationships_schema["maxItems"] = max_relationships
     return {
         "type": "object",
         "properties": {
@@ -207,11 +232,8 @@ def _kg_extraction_arguments_schema(
                     "type": "object",
                     "properties": {
                         "chunk_id": {"type": "string"},
-                        "nodes": {"type": "array", "items": _kg_node_schema(node_labels)},
-                        "relationships": {
-                            "type": "array",
-                            "items": _kg_relationship_schema(relationship_types),
-                        },
+                        "nodes": nodes_schema,
+                        "relationships": relationships_schema,
                     },
                     "required": ["chunk_id", "nodes", "relationships"],
                     "additionalProperties": False,
@@ -223,26 +245,41 @@ def _kg_extraction_arguments_schema(
     }
 
 
+def _kg_array_limit(config: Mapping[str, Any], key: str, default: int) -> int:
+    """Return a positive integer per-chunk cap from *config*, else *default*."""
+    value = config.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return default
+    return value
+
+
 def kg_extraction_json_schema_response_format(config: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Return the strict structured-output contract for an extraction *config*.
 
     In constrained mode the label and relationship-type ``enum`` lists mirror
     the configured taxonomy, so a structured-output-capable endpoint rejects
     off-list values instead of inventing labels that would fragment entity
-    identity. Free mode leaves both unconstrained.
+    identity. Free mode leaves both unconstrained. Both modes bound the
+    ``nodes``/``relationships`` arrays so guided decoding cannot spend the whole
+    completion budget on one dense chunk and truncate the JSON.
     """
     node_labels: Sequence[str] | None = None
     relationship_types: Sequence[str] | None = None
-    if config is None or config.get("mode", "constrained") == "constrained":
-        config = config or {}
+    config = config or {}
+    if config.get("mode", "constrained") == "constrained":
         node_labels = tuple(config.get("node_labels", DEFAULT_KG_NODE_LABELS))
         relationship_types = tuple(config.get("relationship_types", DEFAULT_KG_RELATIONSHIP_TYPES))
+        max_entities = KG_MAX_ENTITIES_PER_CHUNK
+        max_relationships = KG_MAX_RELATIONSHIPS_PER_CHUNK
+    else:
+        max_entities = _kg_array_limit(config, "max_entities_per_chunk", KG_MAX_ENTITIES_PER_CHUNK)
+        max_relationships = _kg_array_limit(config, "max_relationships_per_chunk", KG_MAX_RELATIONSHIPS_PER_CHUNK)
     return {
         "type": "json_schema",
         "json_schema": {
             "name": "kg_extraction",
             "strict": True,
-            "schema": _kg_extraction_arguments_schema(node_labels, relationship_types),
+            "schema": _kg_extraction_arguments_schema(node_labels, relationship_types, max_entities, max_relationships),
         },
     }
 

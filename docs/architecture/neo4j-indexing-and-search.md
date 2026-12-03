@@ -113,6 +113,12 @@ Each chunk is therefore one KG extraction input; an upstream chunk that is too l
 The prompt states both caps as hard limits and asks the model to keep entity names and any
 schema-required descriptions to a short phrase (`KG_MAX_DESCRIPTION_WORDS`, default 8), so a dense
 chunk cannot spend the completion budget on verbose output and truncate the JSON.
+The `json_schema` contract enforces the same bounds server-side: `nodes` and `relationships` carry
+`maxItems` equal to the configured per-chunk caps, entity names carry `maxLength`
+(`KG_MAX_NAME_CHARS`, default 128), and model-invented node ids carry `maxLength`
+(`KG_MAX_ID_CHARS`, default 64). A prompt-only limit is advisory, so guided decoding could otherwise
+emit a legal but unbounded response and stop at `finish_reason=length` with unparseable JSON.
+`json_object` mode cannot enforce these bounds; it relies on the prompt and local validation only.
 
 Constrained mode ships with seven general node labels (`Person`, `Organization`, `Place`, `Event`,
 `Product`, `Technology`, `Concept`) and six relationship types (`RELATED_TO`, `PART_OF`, `LOCATED_IN`,
@@ -132,7 +138,7 @@ changing it triggers a rebuild. Keep both sets small: every distinct label split
 collection-scoped merge key.
 
 Both modes accept `kg_extraction_config.max_completion_tokens`, a positive integer
-defaulting to `4096`. It caps each entity-extraction response independently of the
+defaulting to `2048`. It caps each entity-extraction response independently of the
 model's answer-generation limit and does not mutate the model's general parameters.
 For example, pass `kg_extraction_config={"mode": "constrained", "max_completion_tokens": 8192}`
 to `AI4RAGExperiment` or `Neo4jGraphStore` for a larger extraction response.

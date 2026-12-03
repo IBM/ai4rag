@@ -182,10 +182,10 @@ class TestGraphCollectionReuse:
 
         assert captured["knowledge_graph"] == {
             "model_id": "kg-extractor",
-            "model_params": {"temperature": 0.2, "max_completion_tokens": 4096},
+            "model_params": {"temperature": 0.2, "max_completion_tokens": 2048},
             "extraction_config": {
                 "mode": "free",
-                "max_completion_tokens": 4096,
+                "max_completion_tokens": 2048,
                 "response_format": "json_schema",
                 "max_entities_per_chunk": 3,
                 "max_relationships_per_chunk": 4,
@@ -293,7 +293,7 @@ class TestGraphCollectionReuse:
         capture(
             {
                 "mode": "constrained",
-                "max_completion_tokens": 4096,
+                "max_completion_tokens": 2048,
                 "response_format": "json_schema",
                 "max_skipped_chunks": 0,
                 "partial_failure_policy": "raise",

@@ -27,6 +27,7 @@ from ai4rag.rag.vector_store.neo4j import (
     _KGExtractionDegradedError,
     _KGExtractionRateLimitedError,
 )
+from ai4rag.rag.vector_store.neo4j_schema import KG_MAX_ID_CHARS, KG_MAX_NAME_CHARS
 from ai4rag.rag.vector_store.neo4j_utils import (
     _KG_LEXICAL_GRAPH_CONFIG,
     DEFAULT_KG_EXTRACTION_CONCURRENCY,
@@ -289,8 +290,8 @@ class TestNeo4jConfig:
 
 
 class TestKGExtractionConfig:
-    def test_default_completion_limit_is_4096(self):
-        assert _validate_kg_extraction_config(None)["max_completion_tokens"] == 4096
+    def test_default_completion_limit_is_2048(self):
+        assert _validate_kg_extraction_config(None)["max_completion_tokens"] == 2048
 
     def test_default_partial_failure_policy_is_raise(self):
         assert _validate_kg_extraction_config(None)["partial_failure_policy"] == "raise"
@@ -477,6 +478,49 @@ class TestKGExtractionConfig:
 
         assert "enum" not in chunk_schema["properties"]["nodes"]["items"]["properties"]["label"]
         assert "enum" not in chunk_schema["properties"]["relationships"]["items"]["properties"]["type"]
+        # Without an enum, the name must still be length-bounded.
+        assert chunk_schema["properties"]["nodes"]["items"]["properties"]["label"]["maxLength"] == KG_MAX_NAME_CHARS
+        assert (
+            chunk_schema["properties"]["relationships"]["items"]["properties"]["type"]["maxLength"] == KG_MAX_NAME_CHARS
+        )
+
+    def test_json_schema_bounds_every_generated_array_and_string(self):
+        """Guided decoding must cap the payload, not only the prompt."""
+        config = _validate_kg_extraction_config(None)
+
+        chunk_schema = kg_extraction_json_schema_response_format(config)["json_schema"]["schema"]["properties"][
+            "chunks"
+        ]["items"]
+        nodes = chunk_schema["properties"]["nodes"]
+        relationships = chunk_schema["properties"]["relationships"]
+
+        assert nodes["maxItems"] == KG_MAX_ENTITIES_PER_CHUNK
+        assert relationships["maxItems"] == KG_MAX_RELATIONSHIPS_PER_CHUNK
+        assert nodes["items"]["properties"]["id"]["maxLength"] == KG_MAX_ID_CHARS
+        assert nodes["items"]["properties"]["properties"]["properties"]["name"]["maxLength"] == KG_MAX_NAME_CHARS
+        assert relationships["items"]["properties"]["start_node_id"]["maxLength"] == KG_MAX_ID_CHARS
+        assert relationships["items"]["properties"]["end_node_id"]["maxLength"] == KG_MAX_ID_CHARS
+
+    def test_free_mode_json_schema_uses_configured_array_caps(self):
+        config = _validate_kg_extraction_config(
+            {"mode": "free", "max_entities_per_chunk": 3, "max_relationships_per_chunk": 4}
+        )
+
+        chunk_schema = kg_extraction_json_schema_response_format(config)["json_schema"]["schema"]["properties"][
+            "chunks"
+        ]["items"]
+
+        assert chunk_schema["properties"]["nodes"]["maxItems"] == 3
+        assert chunk_schema["properties"]["relationships"]["maxItems"] == 4
+
+    def test_free_mode_json_schema_falls_back_to_default_caps_for_unset_limits(self):
+        """A raw config must never produce an unbounded array."""
+        chunk_schema = kg_extraction_json_schema_response_format(
+            {"mode": "free", "max_entities_per_chunk": None, "max_relationships_per_chunk": None}
+        )["json_schema"]["schema"]["properties"]["chunks"]["items"]
+
+        assert chunk_schema["properties"]["nodes"]["maxItems"] == KG_MAX_ENTITIES_PER_CHUNK
+        assert chunk_schema["properties"]["relationships"]["maxItems"] == KG_MAX_RELATIONSHIPS_PER_CHUNK
 
     def test_taxonomy_description_explains_ambiguous_types(self):
         text = describe_kg_taxonomy(
@@ -875,7 +919,7 @@ class TestAddDocuments:
             store._run_kg_pipeline(self._make_chunks(3), MagicMock(), perform_entity_resolution=False)
 
         assert request_sizes == [1, 1, 1]
-        assert completion_limits == [4096, 4096, 4096]
+        assert completion_limits == [2048, 2048, 2048]
 
     def test_kg_pipeline_skips_a_chunk_after_an_sdk_exhausted_request(
         self, mock_driver_cls, mock_embedding, neo4j_config
@@ -905,7 +949,7 @@ class TestAddDocuments:
         with patch.object(_LLMAdapter, "ainvoke_with_completion_limit", run_pipeline):
             store._run_kg_pipeline(self._make_chunks(2), MagicMock(), perform_entity_resolution=False)
 
-        assert completion_limits == [4096, 4096]
+        assert completion_limits == [2048, 2048]
         assert not store.is_kg_extraction_degraded
 
     def test_kg_pipeline_skips_a_chunk_with_a_malformed_response(self, mock_driver_cls, mock_embedding, neo4j_config):
