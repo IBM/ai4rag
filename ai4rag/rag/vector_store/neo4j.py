@@ -86,6 +86,17 @@ def _suppress_neo4j_graphrag_info_logs() -> Iterator[None]:
 _CUSTOM_CA_URI_SCHEMES = {"neo4j+s": "neo4j", "bolt+s": "bolt"}
 
 
+def _kg_prompt_chunk_id(index: int) -> str:
+    """Return the short chunk id the prompt sends for the chunk at *index*.
+
+    Extraction sends one chunk per request. Asking the model to copy a
+    64-character SHA-256 id makes an occasional transcription error enough to
+    discard an otherwise good extraction, so the prompt carries a two-character
+    alias that the parser maps back to the canonical id locally.
+    """
+    return f"c{index}"
+
+
 class _KGResponseFormatError(ValueError):
     """An LLM response could not be decoded as the requested KG extraction schema."""
 
@@ -465,6 +476,7 @@ class Neo4jGraphStore(BaseVectorStore):
             extracted_graphs_lock = asyncio.Lock()
             skipped_chunk_ids: list[str] = []
             skipped_chunks_lock = asyncio.Lock()
+            empty_response_chunks = 0
             consecutive_rate_limits = 0
             rate_limit_lock = asyncio.Lock()
             rate_limit_breaker = asyncio.Event()
@@ -510,10 +522,24 @@ class Neo4jGraphStore(BaseVectorStore):
 
             async def _process_chunk(chunk: AI4RAGChunk) -> None:
                 """Extract one chunk, recording it on success or skipping it on failure."""
+                nonlocal empty_response_chunks
                 try:
                     response = await _request(chunk)
                     await _record_success()
                     graphs, missing = self._parse_kg_extraction_response(response.content, [chunk], on_error)
+                    if missing and not graphs:
+                        # One chunk per request: a valid response without an entry
+                        # means the model found no entities in that chunk. That is
+                        # a normal extraction result, not a failure, so record an
+                        # entity-free graph and keep the chunk.
+                        logger.info(
+                            "KG extraction found no entities for the requested chunk (collection=%s, chunk_id=%s).",
+                            self._collection_name,
+                            chunk.chunk_id,
+                        )
+                        graphs, missing = [(chunk, Neo4jGraph(nodes=[], relationships=[]))], []
+                        async with extracted_graphs_lock:
+                            empty_response_chunks += 1
                     async with extracted_graphs_lock:
                         extracted_graphs.extend((item.chunk_id, graph) for item, graph in graphs)
                     if missing:
@@ -569,6 +595,14 @@ class Neo4jGraphStore(BaseVectorStore):
                 ):
                     raise _KGExtractionDegradedError(message)
                 logger.error(message)
+            elif empty_response_chunks == len(chunks):
+                # Every chunk answered validly without entities, which is a
+                # legitimate extraction result rather than a degraded run.
+                logger.info(
+                    "KG extraction found no entities in any of the %d chunks (collection=%s).",
+                    len(chunks),
+                    self._collection_name,
+                )
             elif skipped_count > self._kg_extraction_config["max_skipped_chunks"]:
                 message = "KG extraction is degraded for collection=%s: skipped %d of %d chunks (allowed=%d)."
                 self._kg_extraction_degraded = True
@@ -647,7 +681,7 @@ class Neo4jGraphStore(BaseVectorStore):
             schema = "Choose concise node labels and relationship types supported by the text."
             max_entities = self._kg_extraction_config["max_entities_per_chunk"]
             max_relationships = self._kg_extraction_config["max_relationships_per_chunk"]
-        payload = [{"chunk_id": chunk.chunk_id, "text": chunk.text} for chunk in chunks]
+        payload = [{"chunk_id": _kg_prompt_chunk_id(index), "text": chunk.text} for index, chunk in enumerate(chunks)]
         # Examples must only use names from the configured taxonomy, or the model
         # may copy a label the endpoint would then reject. Free mode has no
         # taxonomy, so any label is allowed; otherwise prefer two distinct
@@ -699,7 +733,10 @@ class Neo4jGraphStore(BaseVectorStore):
         content: str, chunks: list[AI4RAGChunk], on_error: str
     ) -> tuple[list[tuple[AI4RAGChunk, Neo4jGraph]], list[AI4RAGChunk]]:
         """Validate one extraction response and return successful graphs plus chunks that are still missing."""
-        chunk_by_id = {chunk.chunk_id: chunk for chunk in chunks}
+        # Accept both the short prompt alias and the canonical id a model may echo
+        # back in ``json_object`` mode.
+        chunk_by_id = {_kg_prompt_chunk_id(index): chunk for index, chunk in enumerate(chunks)}
+        chunk_by_id.update({chunk.chunk_id: chunk for chunk in chunks})
         try:
             result = json.loads(content)
             entries = result["chunks"]
@@ -713,8 +750,13 @@ class Neo4jGraphStore(BaseVectorStore):
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
-            chunk_id = entry.get("chunk_id")
-            if not isinstance(chunk_id, str) or chunk_id not in chunk_by_id or chunk_id in seen_ids:
+            raw_chunk_id = entry.get("chunk_id")
+            requested = chunk_by_id.get(raw_chunk_id) if isinstance(raw_chunk_id, str) else None
+            if requested is None and len(chunks) == 1:
+                # The request carried exactly one chunk, so the answer belongs to
+                # it even when the model echoed a mangled or invented id.
+                requested = chunks[0]
+            if requested is None or requested.chunk_id in seen_ids:
                 continue
             try:
                 graph = Neo4jGraph.model_validate(
@@ -725,10 +767,13 @@ class Neo4jGraphStore(BaseVectorStore):
                     raise
                 logger.error("KG extraction response has improper graph format for one chunk.")
                 continue
-            seen_ids.add(chunk_id)
-            graphs.append((chunk_by_id[chunk_id], graph))
+            seen_ids.add(requested.chunk_id)
+            graphs.append((requested, graph))
         missing = [chunk for chunk in chunks if chunk.chunk_id not in seen_ids]
-        if missing:
+        if missing and len(chunks) > 1:
+            # Single-chunk requests are resolved by the caller, which treats a
+            # valid answer without an entry as an entity-free chunk rather than
+            # an omission, so only multi-chunk omissions are real warnings.
             logger.warning("KG extraction response omitted or invalidated %d requested chunks.", len(missing))
         return graphs, missing
 

@@ -488,14 +488,15 @@ class TestKGExtractionConfig:
         """Guided decoding must cap the payload, not only the prompt."""
         config = _validate_kg_extraction_config(None)
 
-        chunk_schema = kg_extraction_json_schema_response_format(config)["json_schema"]["schema"]["properties"][
-            "chunks"
-        ]["items"]
+        schema_properties = kg_extraction_json_schema_response_format(config)["json_schema"]["schema"]["properties"]
+        chunk_schema = schema_properties["chunks"]["items"]
         nodes = chunk_schema["properties"]["nodes"]
         relationships = chunk_schema["properties"]["relationships"]
 
         assert nodes["maxItems"] == KG_MAX_ENTITIES_PER_CHUNK
         assert relationships["maxItems"] == KG_MAX_RELATIONSHIPS_PER_CHUNK
+        # A chunk with no entities is valid, so the answer may omit the entry.
+        assert "minItems" not in schema_properties["chunks"]
         assert nodes["items"]["properties"]["id"]["maxLength"] == KG_MAX_ID_CHARS
         assert nodes["items"]["properties"]["properties"]["properties"]["name"]["maxLength"] == KG_MAX_NAME_CHARS
         assert relationships["items"]["properties"]["start_node_id"]["maxLength"] == KG_MAX_ID_CHARS
@@ -850,9 +851,7 @@ class TestAddDocuments:
         assert f"{KG_MAX_RELATIONSHIPS_PER_CHUNK} relationships" in prompt
         assert "Never exceed these limits" in prompt
         assert "generate a concise, factual description of no more than 8 words" in prompt
-        assert json.loads(prompt.rsplit("Input chunks:\n", maxsplit=1)[1]) == [
-            {"chunk_id": chunk.chunk_id, "text": text}
-        ]
+        assert json.loads(prompt.rsplit("Input chunks:\n", maxsplit=1)[1]) == [{"chunk_id": "c0", "text": text}]
 
     def test_kg_response_uses_maas_compatible_json_object_mode(self, _mock_driver_cls):
         assert KG_EXTRACTION_JSON_OBJECT_RESPONSE_FORMAT == {"type": "json_object"}
@@ -977,10 +976,10 @@ class TestAddDocuments:
 
         assert request_sizes == [1, 1]
 
-    def test_kg_pipeline_skips_a_chunk_omitted_from_a_valid_response(
-        self, mock_driver_cls, mock_embedding, neo4j_config
+    def test_kg_pipeline_treats_an_omitted_single_chunk_response_as_entity_free(
+        self, mock_driver_cls, mock_embedding, neo4j_config, caplog
     ):
-        """A response that omits its own chunk is skipped without a second request."""
+        """A one-chunk request that answers with an empty list found no entities."""
         store = Neo4jGraphStore(
             mock_embedding,
             neo4j_config,
@@ -991,18 +990,74 @@ class TestAddDocuments:
 
         async def run_pipeline(_, prompt, _completion_limit):
             payload = json.loads(prompt.rsplit("Input chunks:\n", maxsplit=1)[1])
-            omitted_request = not request_sizes
             request_sizes.append(len(payload))
-            if omitted_request:
+            if len(request_sizes) == 1:
                 return SimpleNamespace(content=json.dumps({"chunks": []}))
             return SimpleNamespace(
                 content=json.dumps({"chunks": [{"chunk_id": payload[0]["chunk_id"], "nodes": [], "relationships": []}]})
             )
 
-        with patch.object(_LLMAdapter, "ainvoke_with_completion_limit", run_pipeline):
+        with (
+            caplog.at_level(logging.INFO),
+            patch.object(_LLMAdapter, "ainvoke_with_completion_limit", run_pipeline),
+        ):
             store._run_kg_pipeline(self._make_chunks(2), MagicMock(), perform_entity_resolution=False)
 
         assert request_sizes == [1, 1]
+        assert not store.is_kg_extraction_degraded
+        assert "found no entities" in caplog.text
+        assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+    def test_kg_pipeline_accepts_a_run_where_every_chunk_is_entity_free(
+        self, mock_driver_cls, mock_embedding, neo4j_config, caplog
+    ):
+        """A document with no entities everywhere is a valid empty graph, not a failure."""
+        store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
+
+        async def run_pipeline(_, _prompt, _completion_limit):
+            return SimpleNamespace(content=json.dumps({"chunks": []}))
+
+        with (
+            caplog.at_level(logging.INFO),
+            patch.object(_LLMAdapter, "ainvoke_with_completion_limit", run_pipeline),
+        ):
+            store._run_kg_pipeline(self._make_chunks(2), MagicMock(), perform_entity_resolution=False)
+
+        assert not store.is_kg_extraction_degraded
+        assert "found no entities in any of the 2 chunks" in caplog.text
+        assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+    def test_kg_pipeline_attributes_a_mismatched_chunk_id_to_the_only_chunk(
+        self, mock_driver_cls, mock_embedding, neo4j_config
+    ):
+        """A mangled id cannot discard the extraction of a single-chunk request."""
+        store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
+        captured: list[tuple[str, object]] = []
+
+        async def run_pipeline(_, _prompt, _completion_limit):
+            return SimpleNamespace(
+                content=json.dumps(
+                    {
+                        "chunks": [
+                            {
+                                "chunk_id": "c0-truncated",
+                                "nodes": [{"id": "n1", "label": "Person", "properties": {"name": "Ada"}}],
+                                "relationships": [],
+                            }
+                        ]
+                    }
+                )
+            )
+
+        with (
+            patch.object(_LLMAdapter, "ainvoke_with_completion_limit", run_pipeline),
+            patch.object(_CanonicalKGWriter, "write_graphs", lambda _self, graphs: captured.extend(graphs)),
+        ):
+            store._run_kg_pipeline(self._make_chunks(1), MagicMock(), perform_entity_resolution=False)
+
+        assert len(captured) == 1
+        assert captured[0][0] == self._make_chunks(1)[0].chunk_id
+        assert [node.properties["name"] for node in captured[0][1].nodes] == ["Ada"]
 
     def test_kg_pipeline_configures_the_strict_json_schema_response_mode(
         self, mock_driver_cls, mock_embedding, neo4j_config
