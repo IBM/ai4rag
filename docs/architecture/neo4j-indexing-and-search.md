@@ -132,9 +132,9 @@ changing it triggers a rebuild. Keep both sets small: every distinct label split
 collection-scoped merge key.
 
 Both modes accept `kg_extraction_config.max_completion_tokens`, a positive integer
-defaulting to `2048`. It caps each entity-extraction response independently of the
+defaulting to `4096`. It caps each entity-extraction response independently of the
 model's answer-generation limit and does not mutate the model's general parameters.
-For example, pass `kg_extraction_config={"mode": "constrained", "max_completion_tokens": 2048}`
+For example, pass `kg_extraction_config={"mode": "constrained", "max_completion_tokens": 8192}`
 to `AI4RAGExperiment` or `Neo4jGraphStore` for a larger extraction response.
 
 The pipeline builds a temporary lexical graph for extraction, using `__AI4RAG_KG_SOURCE_DOCUMENT__` and `__AI4RAG_KG_SOURCE_CHUNK__` labels.

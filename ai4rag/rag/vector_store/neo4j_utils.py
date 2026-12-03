@@ -85,7 +85,7 @@ _KG_WRITE_BATCH_SIZE = 1000
 # Cap KG extraction output high enough that a dense chunk's constrained graph
 # JSON is not truncated to an unparseable payload, while still bounding the
 # response so a single request does not run away.
-DEFAULT_KG_EXTRACTION_MAX_COMPLETION_TOKENS = 2048
+DEFAULT_KG_EXTRACTION_MAX_COMPLETION_TOKENS = 4096
 # SDK retries cover short-lived blips; these application-level retries absorb
 # gateway rate-limit windows and transient 5xx responses between them.
 DEFAULT_KG_LLM_MAX_RETRIES = 4

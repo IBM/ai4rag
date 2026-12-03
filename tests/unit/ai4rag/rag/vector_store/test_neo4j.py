@@ -289,8 +289,8 @@ class TestNeo4jConfig:
 
 
 class TestKGExtractionConfig:
-    def test_default_completion_limit_is_2048(self):
-        assert _validate_kg_extraction_config(None)["max_completion_tokens"] == 2048
+    def test_default_completion_limit_is_4096(self):
+        assert _validate_kg_extraction_config(None)["max_completion_tokens"] == 4096
 
     def test_default_partial_failure_policy_is_raise(self):
         assert _validate_kg_extraction_config(None)["partial_failure_policy"] == "raise"
@@ -875,7 +875,7 @@ class TestAddDocuments:
             store._run_kg_pipeline(self._make_chunks(3), MagicMock(), perform_entity_resolution=False)
 
         assert request_sizes == [1, 1, 1]
-        assert completion_limits == [2048, 2048, 2048]
+        assert completion_limits == [4096, 4096, 4096]
 
     def test_kg_pipeline_skips_a_chunk_after_an_sdk_exhausted_request(
         self, mock_driver_cls, mock_embedding, neo4j_config
@@ -905,7 +905,7 @@ class TestAddDocuments:
         with patch.object(_LLMAdapter, "ainvoke_with_completion_limit", run_pipeline):
             store._run_kg_pipeline(self._make_chunks(2), MagicMock(), perform_entity_resolution=False)
 
-        assert completion_limits == [2048, 2048]
+        assert completion_limits == [4096, 4096]
         assert not store.is_kg_extraction_degraded
 
     def test_kg_pipeline_skips_a_chunk_with_a_malformed_response(self, mock_driver_cls, mock_embedding, neo4j_config):
