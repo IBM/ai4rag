@@ -101,6 +101,14 @@ DEFAULT_KG_RATE_LIMIT_BREAKER_THRESHOLD = 12
 # still using endpoint capacity for large runs.
 DEFAULT_KG_EXTRACTION_CONCURRENCY = 4
 KG_LLM_RETRY_MAX_BACKOFF_SECONDS = 60.0
+# Added to the prompt when re-requesting a chunk whose previous response was cut
+# off at the completion limit, so the model shrinks the payload instead of
+# reproducing the same over-long output.
+_KG_TRUNCATION_RETRY_HINT = (
+    "\n\nThe previous response was cut off at the completion-token limit. "
+    "Return a shorter, complete JSON response: include fewer entities and relationships "
+    "and keep every description to a brief phrase."
+)
 _RETRYABLE_HTTP_STATUS_CODES = frozenset({408, 409, 425, 429})
 
 # KG extraction settings that only tune how extraction runs (throughput, retry
@@ -342,6 +350,24 @@ def _kg_message_content(message: Any) -> str:
     return content if isinstance(content, str) else ""
 
 
+def _kg_response_stop_reason(response: Any) -> Any:
+    """Return a chat-completion choice's finish reason, if the endpoint reports one."""
+    return response.get("finish_reason") if isinstance(response, Mapping) else getattr(response, "finish_reason", None)
+
+
+def _with_truncation_hint(input: list[LLMMessage]) -> list[LLMMessage]:  # pylint: disable=redefined-builtin
+    """Return a copy of the messages with a truncation hint appended to the last user turn."""
+    messages = list(input)
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if isinstance(message, Mapping) and message.get("role") == "user":
+            messages[index] = {**message, "content": f"{message.get('content', '')}{_KG_TRUNCATION_RETRY_HINT}"}
+            break
+    else:
+        messages.append({"role": "user", "content": _KG_TRUNCATION_RETRY_HINT})
+    return messages
+
+
 class _LLMAdapter(_NeoLLMInterface):  # type: ignore[misc]  # pylint: disable=too-many-instance-attributes
     """Wraps :class:`BaseFoundationModel` to satisfy ``neo4j_graphrag``'s LLM interface.
 
@@ -415,6 +441,18 @@ class _LLMAdapter(_NeoLLMInterface):  # type: ignore[misc]  # pylint: disable=to
             model_kwargs["response_format"] = effective_response_format
         started_at = perf_counter()
         response = self._chat_with_retries(input, model_kwargs)
+        # Guided decoding can still hit the completion limit on a dense chunk and
+        # return truncated JSON. A single re-request is cheap and often completes
+        # the payload, so retry once before letting the caller's error policy run.
+        if _kg_response_stop_reason(response) == "length":
+            with self._metrics_lock:
+                self._retries += 1
+            logger.warning(
+                "KG extraction LLM response was truncated at the completion limit "
+                "(stop_reason=length); retrying once (model=%s).",
+                self._model.model_id,
+            )
+            response = self._chat_with_retries(_with_truncation_hint(input), model_kwargs)
         with self._metrics_lock:
             self._elapsed_seconds += perf_counter() - started_at
         self._log_stop_reason(response)
@@ -463,9 +501,7 @@ class _LLMAdapter(_NeoLLMInterface):  # type: ignore[misc]  # pylint: disable=to
 
     def _log_stop_reason(self, response: Any) -> None:
         """Log the model's finish reason without leaking response content."""
-        stop_reason = (
-            response.get("finish_reason") if isinstance(response, Mapping) else getattr(response, "finish_reason", None)
-        )
+        stop_reason = _kg_response_stop_reason(response)
         logger.info(
             "KG extraction LLM response received (model=%s, stop_reason=%s).",
             self._model.model_id,

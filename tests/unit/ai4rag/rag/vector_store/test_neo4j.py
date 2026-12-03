@@ -1269,8 +1269,8 @@ class _HttpStatusError(Exception):
         self.response = SimpleNamespace(status_code=status_code, headers=headers)
 
 
-def _chat_choice(content: str = "{}") -> SimpleNamespace:
-    return SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content=content))
+def _chat_choice(content: str = "{}", finish_reason: str = "stop") -> SimpleNamespace:
+    return SimpleNamespace(finish_reason=finish_reason, message=SimpleNamespace(content=content))
 
 
 # ---------------------------------------------------------------------------
@@ -1358,6 +1358,66 @@ class TestKGExtractionResilience:
             adapter.invoke([{"role": "user", "content": "hello"}])
 
         assert adapter.metrics[0] == 2
+
+    def test_adapter_retries_once_when_a_response_is_truncated(self, _mock_driver_cls):
+        """A finish_reason=length response is re-requested once and the retry is returned."""
+        model = MagicMock(model_id="test-model")
+        model.chat.side_effect = [
+            [_chat_choice('{"chunks": [{"chunk_id": "c0"', finish_reason="length")],
+            [_chat_choice('{"chunks": []}')],
+        ]
+        adapter = _LLMAdapter(model, max_retries=2, retry_base_seconds=0.01)
+
+        response = adapter.invoke([{"role": "user", "content": "hello"}])
+
+        assert json.loads(response.content) == {"chunks": []}
+        assert model.chat.call_count == 2
+        assert adapter.retry_metrics == (1, 0)
+
+    def test_adapter_tells_the_model_its_previous_response_was_truncated(self, _mock_driver_cls):
+        """The re-request adds a hint so the model shrinks the payload instead of repeating it."""
+        model = MagicMock(model_id="test-model")
+        model.chat.side_effect = [
+            [_chat_choice('{"chunks": [', finish_reason="length")],
+            [_chat_choice('{"chunks": []}')],
+        ]
+        adapter = _LLMAdapter(model, max_retries=2, retry_base_seconds=0.01)
+        original = [{"role": "user", "content": "Extract entities."}]
+
+        adapter.invoke(original)
+
+        first_messages = model.chat.call_args_list[0].args[0]
+        retry_messages = model.chat.call_args_list[1].args[0]
+        assert first_messages[0]["content"] == "Extract entities."
+        assert retry_messages[0]["content"].startswith("Extract entities.")
+        assert "cut off at the completion-token limit" in retry_messages[0]["content"]
+        assert original == [{"role": "user", "content": "Extract entities."}]
+
+    def test_adapter_retries_a_truncation_only_once(self, _mock_driver_cls):
+        """A second truncated response is returned as-is so the caller's policy applies."""
+        model = MagicMock(model_id="test-model")
+        truncations = [
+            [_chat_choice('{"chunks": [{"chunk_id": "c0"', finish_reason="length")],
+            [_chat_choice('{"chunks": [{"chunk_id": "c0"', finish_reason="length")],
+        ]
+        model.chat.side_effect = list(truncations)
+        adapter = _LLMAdapter(model, max_retries=2, retry_base_seconds=0.01)
+
+        response = adapter.invoke([{"role": "user", "content": "hello"}])
+
+        assert response.content == '{"chunks": [{"chunk_id": "c0"'
+        assert model.chat.call_count == 2
+        assert adapter.retry_metrics == (1, 0)
+
+    def test_adapter_does_not_retry_a_complete_response(self, _mock_driver_cls):
+        model = MagicMock(model_id="test-model")
+        model.chat.side_effect = [[_chat_choice('{"chunks": []}')]]
+        adapter = _LLMAdapter(model, max_retries=2, retry_base_seconds=0.01)
+
+        adapter.invoke([{"role": "user", "content": "hello"}])
+
+        assert model.chat.call_count == 1
+        assert adapter.retry_metrics == (0, 0)
 
     def test_adapter_reports_exhausted_retries(self, _mock_driver_cls):
         model = MagicMock(model_id="test-model")
