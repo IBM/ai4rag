@@ -289,8 +289,11 @@ class TestNeo4jConfig:
 
 
 class TestKGExtractionConfig:
-    def test_default_completion_limit_is_1024(self):
-        assert _validate_kg_extraction_config(None)["max_completion_tokens"] == 1024
+    def test_default_completion_limit_is_2048(self):
+        assert _validate_kg_extraction_config(None)["max_completion_tokens"] == 2048
+
+    def test_default_partial_failure_policy_is_raise(self):
+        assert _validate_kg_extraction_config(None)["partial_failure_policy"] == "raise"
 
     def test_default_max_concurrent_is_four(self):
         assert _validate_kg_extraction_config(None)["max_concurrent"] == DEFAULT_KG_EXTRACTION_CONCURRENCY
@@ -872,7 +875,7 @@ class TestAddDocuments:
             store._run_kg_pipeline(self._make_chunks(3), MagicMock(), perform_entity_resolution=False)
 
         assert request_sizes == [1, 1, 1]
-        assert completion_limits == [1024, 1024, 1024]
+        assert completion_limits == [2048, 2048, 2048]
 
     def test_kg_pipeline_skips_a_chunk_after_an_sdk_exhausted_request(
         self, mock_driver_cls, mock_embedding, neo4j_config
@@ -902,12 +905,17 @@ class TestAddDocuments:
         with patch.object(_LLMAdapter, "ainvoke_with_completion_limit", run_pipeline):
             store._run_kg_pipeline(self._make_chunks(2), MagicMock(), perform_entity_resolution=False)
 
-        assert completion_limits == [1024, 1024]
+        assert completion_limits == [2048, 2048]
         assert not store.is_kg_extraction_degraded
 
     def test_kg_pipeline_skips_a_chunk_with_a_malformed_response(self, mock_driver_cls, mock_embedding, neo4j_config):
         """Malformed output is not retried; the affected chunk is skipped alone."""
-        store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
+        store = Neo4jGraphStore(
+            mock_embedding,
+            neo4j_config,
+            collection_name="ai4rag_col",
+            kg_extraction_config={"partial_failure_policy": "degrade", "max_skipped_chunks": 1},
+        )
         request_sizes: list[int] = []
 
         async def run_pipeline(_, prompt, _completion_limit):
@@ -929,7 +937,12 @@ class TestAddDocuments:
         self, mock_driver_cls, mock_embedding, neo4j_config
     ):
         """A response that omits its own chunk is skipped without a second request."""
-        store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
+        store = Neo4jGraphStore(
+            mock_embedding,
+            neo4j_config,
+            collection_name="ai4rag_col",
+            kg_extraction_config={"partial_failure_policy": "degrade", "max_skipped_chunks": 1},
+        )
         request_sizes: list[int] = []
 
         async def run_pipeline(_, prompt, _completion_limit):
@@ -1057,7 +1070,11 @@ class TestAddDocuments:
             mock_embedding,
             neo4j_config,
             collection_name="ai4rag_col",
-            kg_extraction_config={"fail_on_empty_kg": False, "max_skipped_chunks": 5},
+            kg_extraction_config={
+                "fail_on_empty_kg": False,
+                "partial_failure_policy": "degrade",
+                "max_skipped_chunks": 5,
+            },
         )
 
         class BadRequest(Exception):

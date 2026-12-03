@@ -82,9 +82,10 @@ __all__ = [
 _KG_WRITE_BATCH_SIZE = 1000
 
 
-# Keep KG extraction requests short enough to avoid gateway timeouts for
-# constrained graph generation.
-DEFAULT_KG_EXTRACTION_MAX_COMPLETION_TOKENS = 1024
+# Cap KG extraction output high enough that a dense chunk's constrained graph
+# JSON is not truncated to an unparseable payload, while still bounding the
+# response so a single request does not run away.
+DEFAULT_KG_EXTRACTION_MAX_COMPLETION_TOKENS = 2048
 # SDK retries cover short-lived blips; these application-level retries absorb
 # gateway rate-limit windows and transient 5xx responses between them.
 DEFAULT_KG_LLM_MAX_RETRIES = 4
@@ -216,7 +217,7 @@ def _validate_kg_extraction_config(  # pylint: disable=too-many-branches,too-man
             "max_completion_tokens": DEFAULT_KG_EXTRACTION_MAX_COMPLETION_TOKENS,
             "response_format": "json_schema",
             "max_skipped_chunks": 0,
-            "partial_failure_policy": "degrade",
+            "partial_failure_policy": "raise",
             "max_retries": DEFAULT_KG_LLM_MAX_RETRIES,
             "retry_base_seconds": DEFAULT_KG_LLM_RETRY_BASE_SECONDS,
             "sdk_max_retries": DEFAULT_KG_LLM_SDK_MAX_RETRIES,
@@ -245,7 +246,7 @@ def _validate_kg_extraction_config(  # pylint: disable=too-many-branches,too-man
     max_skipped_chunks = config.get("max_skipped_chunks", 0)
     if isinstance(max_skipped_chunks, bool) or not isinstance(max_skipped_chunks, int) or max_skipped_chunks < 0:
         raise ValueError("kg_extraction_config.max_skipped_chunks must be a non-negative integer.")
-    partial_failure_policy = config.get("partial_failure_policy", "degrade")
+    partial_failure_policy = config.get("partial_failure_policy", "raise")
     if partial_failure_policy not in {"degrade", "raise"}:
         raise ValueError("kg_extraction_config.partial_failure_policy must be 'degrade' or 'raise'.")
     max_retries = config.get("max_retries", DEFAULT_KG_LLM_MAX_RETRIES)
