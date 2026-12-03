@@ -187,9 +187,6 @@ class TestGraphCollectionReuse:
                 "mode": "free",
                 "max_completion_tokens": 1024,
                 "response_format": "json_schema",
-                "max_skipped_chunks": 0,
-                "partial_failure_policy": "degrade",
-                "fail_on_empty_kg": True,
                 "max_entities_per_chunk": 3,
                 "max_relationships_per_chunk": 4,
             },
@@ -214,6 +211,9 @@ class TestGraphCollectionReuse:
             "retry_base_seconds": 2.0,
             "sdk_max_retries": 1,
             "rate_limit_breaker_threshold": 3,
+            "fail_on_empty_kg": False,
+            "partial_failure_policy": "raise",
+            "max_skipped_chunks": 5,
         }
 
         captured: dict = {}
@@ -246,9 +246,6 @@ class TestGraphCollectionReuse:
             "mode": "constrained",
             "max_completion_tokens": 2048,
             "response_format": "json_schema",
-            "max_skipped_chunks": 0,
-            "partial_failure_policy": "degrade",
-            "fail_on_empty_kg": True,
             "node_labels": DEFAULT_KG_NODE_LABELS,
             "relationship_types": DEFAULT_KG_RELATIONSHIP_TYPES,
         }

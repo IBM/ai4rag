@@ -110,12 +110,12 @@ def _make_store(mock_driver_cls, mock_embedding, neo4j_config, collection_name="
 def test_llm_adapter_accepts_base_foundation_model_message_response():
     """The adapter accepts the message mapping promised by BaseFoundationModel."""
     model = MagicMock(model_id="test-model")
-    model.chat.return_value = [{"role": "assistant", "content": '{"nodes": [], "relationships": []}'}]
+    model.chat.return_value = [{"role": "assistant", "content": '{"chunks": []}'}]
 
     adapter = _LLMAdapter(model)
     response = adapter.invoke([{"role": "user", "content": "Extract entities."}])
 
-    assert response.content == '{"nodes": [], "relationships": []}'
+    assert response.content == '{"chunks": []}'
     assert isinstance(adapter, LLMInterfaceV2)
     model.chat.assert_called_once_with([{"role": "user", "content": "Extract entities."}])
 
@@ -123,7 +123,7 @@ def test_llm_adapter_accepts_base_foundation_model_message_response():
 def test_llm_adapter_can_override_the_completion_limit_for_entity_extraction():
     """The KG-specific token cap must not mutate the model's general parameters."""
     model = MagicMock(model_id="test-model")
-    model.chat.return_value = [{"role": "assistant", "content": '{"nodes": [], "relationships": []}'}]
+    model.chat.return_value = [{"role": "assistant", "content": '{"chunks": []}'}]
 
     _LLMAdapter(model, max_completion_tokens=1024).invoke([{"role": "user", "content": "Extract entities."}])
 
@@ -158,19 +158,14 @@ def test_llm_adapter_logs_the_kg_response_stop_reason(caplog):
     assert "KG extraction LLM response received (model=test-model, stop_reason=length)." in caplog.messages
 
 
-def test_llm_adapter_repairs_fenced_singleton_kg_response():
+def test_llm_adapter_recovers_a_fenced_chunks_response():
     model = MagicMock(model_id="test-model")
-    model.chat.return_value = [
-        {
-            "role": "assistant",
-            "content": '```json\n[{"entities": [], "relations": []}]\n```',
-        }
-    ]
+    model.chat.return_value = [{"role": "assistant", "content": '```json\n{"chunks": []}\n```'}]
     adapter = _LLMAdapter(model)
 
     response = adapter.invoke([{"role": "user", "content": "Extract entities."}])
 
-    assert json.loads(response.content) == {"nodes": [], "relationships": []}
+    assert json.loads(response.content) == {"chunks": []}
     assert adapter.metrics[2] == 1
 
 
@@ -315,6 +310,9 @@ class TestKGExtractionConfig:
                 "retry_base_seconds": 2.0,
                 "sdk_max_retries": 1,
                 "rate_limit_breaker_threshold": 3,
+                "fail_on_empty_kg": False,
+                "partial_failure_policy": "raise",
+                "max_skipped_chunks": 2,
             }
         ) == {"mode": "constrained", "max_completion_tokens": 2048}
 
@@ -1196,13 +1194,13 @@ class TestKGExtractionResilience:
 
     def test_adapter_retries_a_rate_limited_call(self, _mock_driver_cls):
         model = MagicMock(model_id="test-model")
-        model.chat.side_effect = [_HttpStatusError(429), [_chat_choice()]]
+        model.chat.side_effect = [_HttpStatusError(429), [_chat_choice('{"chunks": []}')]]
         adapter = _LLMAdapter(model, max_retries=2, retry_base_seconds=0.01)
 
         with patch("ai4rag.rag.vector_store.neo4j_utils.sleep"):
             response = adapter.invoke([{"role": "user", "content": "hello"}])
 
-        assert json.loads(response.content) == {"nodes": [], "relationships": []}
+        assert json.loads(response.content) == {"chunks": []}
         assert model.chat.call_count == 2
         assert adapter.retry_metrics == (1, 0)
 

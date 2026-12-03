@@ -102,10 +102,11 @@ DEFAULT_KG_EXTRACTION_CONCURRENCY = 4
 KG_LLM_RETRY_MAX_BACKOFF_SECONDS = 60.0
 _RETRYABLE_HTTP_STATUS_CODES = frozenset({408, 409, 425, 429})
 
-# KG extraction settings that only tune how extraction runs (throughput and
-# retry behaviour) and never change the graph a run produces. They are excluded
-# from the experiment's collection-reuse key so tuning them never forces a
-# re-index, and so a concurrency/retry change can reuse an identical collection.
+# KG extraction settings that only tune how extraction runs (throughput, retry
+# behaviour, and failure handling) and never change the graph a successful run
+# produces. They are excluded from the experiment's collection-reuse key so
+# tuning them never forces a re-index, and so a concurrency/retry/failure-policy
+# change can reuse an identical collection.
 KG_EXTRACTION_EXECUTION_KEYS = frozenset(
     {
         "max_concurrent",
@@ -113,6 +114,9 @@ KG_EXTRACTION_EXECUTION_KEYS = frozenset(
         "retry_base_seconds",
         "sdk_max_retries",
         "rate_limit_breaker_threshold",
+        "fail_on_empty_kg",
+        "partial_failure_policy",
+        "max_skipped_chunks",
     }
 )
 
@@ -503,16 +507,16 @@ class _LLMAdapter(_NeoLLMInterface):  # type: ignore[misc]  # pylint: disable=to
         return self._invoke([{"role": "user", "content": input}], max_completion_tokens=max_completion_tokens)
 
 
-# Keep malformed payloads untouched so GraphRAG can apply its configured error policy.
-# pylint: disable-next=too-many-return-statements,too-many-branches
+# Keep malformed payloads untouched so the caller can apply its error policy.
 def _normalise_kg_response(content: str) -> str:
-    """Convert common schema-compatible KG response variants to GraphRAG's JSON object.
+    """Recover a fenced or prefixed ``{"chunks": [...]}`` extraction response.
 
-    The extractor expects an object containing ``nodes`` and ``relationships``.
-    Some OpenAI-compatible models instead return a fenced object, a singleton
-    list containing that object, or use ``entities``/``relations`` aliases.
-    Keep unparseable content unchanged so GraphRAG retains its normal error
-    policy, and never log model output because it contains source content.
+    The per-chunk extractor requires ``{"chunks": [...]}``. Some
+    OpenAI-compatible proxies still wrap that object in a code fence or a short
+    preamble when ``json_object`` mode is emulated. Strip those wrappers and
+    return the canonical object. Anything that is not the ``chunks`` contract
+    is returned unchanged so the caller applies its normal error policy, and
+    model output is never logged because it contains source content.
     """
     stripped = content.strip()
     recovered_embedded_object = False
@@ -539,29 +543,11 @@ def _normalise_kg_response(content: str) -> str:
         if parsed is None:
             return content
 
-    if isinstance(parsed, list):
-        if len(parsed) == 1 and isinstance(parsed[0], dict):
-            parsed = parsed[0]
-        else:
-            parsed = {"nodes": parsed, "relationships": []}
-    if not isinstance(parsed, dict):
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("chunks"), list):
         return content
-    if "chunks" in parsed:
-        if isinstance(parsed["chunks"], list):
-            return (
-                content
-                if not recovered_embedded_object and content == stripped and set(parsed) == {"chunks"}
-                else json.dumps({"chunks": parsed["chunks"]})
-            )
+    if not recovered_embedded_object and content == stripped and set(parsed) == {"chunks"}:
         return content
-
-    nodes = parsed.get("nodes", parsed.get("entities", []))
-    relationships = parsed.get("relationships", parsed.get("relations", []))
-    if not isinstance(nodes, list) or not isinstance(relationships, list):
-        return content
-    if not recovered_embedded_object and content == stripped and set(parsed) == {"nodes", "relationships"}:
-        return content
-    return json.dumps({"nodes": nodes, "relationships": relationships})
+    return json.dumps({"chunks": parsed["chunks"]})
 
 
 class _CanonicalKGWriter:
