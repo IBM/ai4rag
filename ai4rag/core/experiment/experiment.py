@@ -54,7 +54,7 @@ from ai4rag.rag.template.registry import get_template_spec
 from ai4rag.rag.vector_store.base_vector_store import BaseVectorStore
 from ai4rag.rag.vector_store.config import BaseVectorStoreConfig, PGVectorConfig
 from ai4rag.rag.vector_store.get_vector_store import get_vector_store
-from ai4rag.rag.vector_store.neo4j import Neo4jGraphRetrievalConfig, is_kg_extraction_degraded_error
+from ai4rag.rag.vector_store.neo4j import Neo4jGraphRetrievalConfig
 from ai4rag.rag.vector_store.neo4j_utils import (
     _validate_kg_extraction_config,
     content_kg_extraction_config,
@@ -553,19 +553,11 @@ class AI4RAGExperiment:
         collection_name = vector_store.collection_name
 
         with vector_store:
-            try:
-                self._ensure_index(vector_store, chunking_params, embedding_model_id=embedding_model.model_id)
-            except Exception as exc:
-                # Neo4j writes canonical chunks before extracting the graph, so a
-                # degraded KG extraction leaves a reusable collection behind.
-                # Record it to avoid re-embedding every chunk on the next pattern.
-                if is_kg_extraction_degraded_error(exc):
-                    self.results.register_collection(
-                        indexing_params=indexing_params,
-                        collection_name=collection_name,
-                    )
-                raise
-            # Record the built index so a later failure does not force a rebuild.
+            self._ensure_index(vector_store, chunking_params, embedding_model_id=embedding_model.model_id)
+            # Record the built index so a later failure in the same pattern does
+            # not force a rebuild. A failed indexing (including a degraded KG
+            # extraction, which now persists nothing) never reaches this line, so
+            # the next pattern rebuilds the collection from scratch.
             self.results.register_collection(
                 indexing_params=indexing_params,
                 collection_name=collection_name,

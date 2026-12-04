@@ -26,7 +26,6 @@ from ai4rag.rag.vector_store.neo4j import (
     Neo4jMemoryError,
     _KGExtractionDegradedError,
     _KGExtractionRateLimitedError,
-    is_kg_extraction_degraded_error,
 )
 from ai4rag.rag.vector_store.neo4j_schema import KG_MAX_ID_CHARS, KG_MAX_NAME_CHARS
 from ai4rag.rag.vector_store.neo4j_utils import (
@@ -796,6 +795,21 @@ class TestAddDocuments:
 
         assert run_pipeline.call_args.kwargs["max_concurrent"] == 7
 
+    def test_degraded_kg_extraction_writes_no_chunks(self, mock_driver_cls, mock_embedding, neo4j_config):
+        """A degraded KG extraction must not persist canonical chunks for reuse."""
+        store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
+        chunks = self._make_chunks(3)
+        session = mock_driver_cls.return_value.session.return_value.__enter__.return_value
+
+        with (
+            patch.object(store, "_run_kg_pipeline", side_effect=_KGExtractionDegradedError("kg degraded")),
+            pytest.raises(_KGExtractionDegradedError),
+        ):
+            store.add_documents(chunks, model=MagicMock())
+
+        session.execute_write.assert_not_called()
+        assert not any("CREATE VECTOR INDEX" in str(call) for call in session.run.call_args_list)
+
     def test_uses_configured_kg_concurrency_by_default(self, mock_driver_cls, mock_embedding, neo4j_config):
         store = Neo4jGraphStore(
             mock_embedding,
@@ -1034,7 +1048,6 @@ class TestAddDocuments:
     ):
         """A mangled id cannot discard the extraction of a single-chunk request."""
         store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
-        captured: list[tuple[str, object]] = []
 
         async def run_pipeline(_, _prompt, _completion_limit):
             return SimpleNamespace(
@@ -1051,15 +1064,12 @@ class TestAddDocuments:
                 )
             )
 
-        with (
-            patch.object(_LLMAdapter, "ainvoke_with_completion_limit", run_pipeline),
-            patch.object(_CanonicalKGWriter, "write_graphs", lambda _self, graphs: captured.extend(graphs)),
-        ):
-            store._run_kg_pipeline(self._make_chunks(1), MagicMock(), perform_entity_resolution=False)
+        with patch.object(_LLMAdapter, "ainvoke_with_completion_limit", run_pipeline):
+            graphs = store._run_kg_pipeline(self._make_chunks(1), MagicMock(), perform_entity_resolution=False)
 
-        assert len(captured) == 1
-        assert captured[0][0] == self._make_chunks(1)[0].chunk_id
-        assert [node.properties["name"] for node in captured[0][1].nodes] == ["Ada"]
+        assert len(graphs) == 1
+        assert graphs[0][0] == self._make_chunks(1)[0].chunk_id
+        assert [node.properties["name"] for node in graphs[0][1].nodes] == ["Ada"]
 
     def test_kg_pipeline_configures_the_strict_json_schema_response_mode(
         self, mock_driver_cls, mock_embedding, neo4j_config
@@ -1189,8 +1199,8 @@ class TestAddDocuments:
 
         assert store.is_kg_extraction_degraded
 
-    def test_breaker_persists_graphs_extracted_before_it_trips(self, mock_driver_cls, mock_embedding, neo4j_config):
-        """A retry must not re-pay for chunks that were already extracted."""
+    def test_breaker_aborts_without_returning_partial_graphs(self, mock_driver_cls, mock_embedding, neo4j_config):
+        """A tripped breaker surfaces an error and returns nothing to persist."""
         store = Neo4jGraphStore(
             mock_embedding,
             neo4j_config,
@@ -1219,16 +1229,11 @@ class TestAddDocuments:
                 )
             raise _HttpStatusError(429)
 
-        writer = MagicMock()
         with (
             patch.object(_LLMAdapter, "ainvoke_with_completion_limit", run_pipeline),
-            patch("ai4rag.rag.vector_store.neo4j._CanonicalKGWriter", return_value=writer),
             pytest.raises(_KGExtractionRateLimitedError),
         ):
             store._run_kg_pipeline(self._make_chunks(4), MagicMock(), max_concurrent=1, perform_entity_resolution=False)
-
-        written = writer.write_graphs.call_args.args[0]
-        assert len(written) == 1
 
     def test_pipeline_can_skip_scoped_entity_resolution(self, mock_driver_cls, mock_embedding, neo4j_config):
         store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
@@ -1273,17 +1278,6 @@ class _HttpStatusError(Exception):
 
 def _chat_choice(content: str = "{}", finish_reason: str = "stop") -> SimpleNamespace:
     return SimpleNamespace(finish_reason=finish_reason, message=SimpleNamespace(content=content))
-
-
-def test_is_kg_extraction_degraded_error_walks_the_wrapped_exception():
-    """A degraded KG failure stays detectable after IndexingError wraps it."""
-    original = _KGExtractionRateLimitedError("rate limited")
-    wrapper = RuntimeError("indexing failed")
-    wrapper.__cause__ = original
-
-    assert is_kg_extraction_degraded_error(original)
-    assert is_kg_extraction_degraded_error(wrapper)
-    assert not is_kg_extraction_degraded_error(RuntimeError("embedding failed"))
 
 
 # ---------------------------------------------------------------------------

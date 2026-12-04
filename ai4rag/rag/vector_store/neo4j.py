@@ -54,7 +54,7 @@ from ai4rag.rag.vector_store.utils import (
     resolve_embedding_dimension,
 )
 
-__all__ = ["Neo4jGraphRetrievalConfig", "Neo4jGraphStore", "Neo4jMemoryError", "is_kg_extraction_degraded_error"]
+__all__ = ["Neo4jGraphRetrievalConfig", "Neo4jGraphStore", "Neo4jMemoryError"]
 
 _SCHEMA = Neo4jGraphSchema
 
@@ -108,32 +108,6 @@ class _KGExtractionDegradedError(RuntimeError):
 
 class _KGExtractionRateLimitedError(_KGExtractionDegradedError):
     """The endpoint rejected KG extraction requests until the breaker tripped."""
-
-
-def is_kg_extraction_degraded_error(error: BaseException) -> bool:
-    """Return whether *error* reports a degraded or aborted KG extraction.
-
-    KG extraction runs after canonical chunks are persisted, so the experiment
-    can still reuse the collection when this is the failure that aborted
-    indexing. Walks the cause/context/``AI4RAGError.exception`` chain because
-    the store's exception is wrapped in ``IndexingError``.
-    """
-    seen: set[int] = set()
-    pending: list[BaseException] = [error]
-    while pending:
-        current = pending.pop()
-        if id(current) in seen:
-            continue
-        seen.add(id(current))
-        if isinstance(current, _KGExtractionDegradedError):
-            return True
-        for candidate in (current.__cause__, current.__context__):
-            if candidate is not None:
-                pending.append(candidate)
-        wrapped = getattr(current, "exception", None)
-        if isinstance(wrapped, BaseException):
-            pending.append(wrapped)
-    return False
 
 
 class Neo4jMemoryError(RuntimeError):
@@ -365,11 +339,14 @@ class Neo4jGraphStore(BaseVectorStore):
         related nodes to this collection without requiring
         :meth:`build_knowledge_graph_from_documents`.
 
-        When *model* is provided via kwargs, entity extraction is performed after
-        indexing: chunks are sent to the LLM, and the resulting
-        ``__Entity__`` nodes are written to Neo4j with ``FROM_CHUNK``
-        relationships so that ``search(mode="graph")`` can expand context via the
-        knowledge graph.
+        When *model* is provided via kwargs, entity extraction runs before the
+        canonical chunks are persisted: chunks are sent to the LLM, and only
+        after every chunk has been extracted are the ``Chunk``/``Document``
+        nodes written and the resulting ``__Entity__`` nodes linked with
+        ``FROM_CHUNK`` relationships, so ``search(mode="graph")`` can expand
+        context via the knowledge graph. A degraded extraction aborts before
+        any write, leaving no partial collection behind for the experiment to
+        reuse.
 
         Parameters
         ----------
@@ -410,6 +387,24 @@ class Neo4jGraphStore(BaseVectorStore):
         for pairs in doc_groups.values():
             pairs.sort(key=lambda p: p[0].metadata.get("sequence_number", 0))
 
+        model = kwargs.get("model", self._foundation_model)
+        graphs: list[tuple[str, Neo4jGraph]] | None = None
+        if model is not None:
+            # Extract the knowledge graph before persisting anything.  The old
+            # flow wrote canonical chunks first, so a degraded extraction left a
+            # half-built collection that still looked reusable and could never
+            # be rebuilt (its chunks were already there, so the KG step was
+            # skipped on every retry).  Extracting first means a failed run
+            # writes nothing and the next pattern rebuilds the collection from
+            # scratch instead of reusing a partial graph.
+            graphs = self._run_kg_pipeline(
+                chunks=[chunk for chunk, _ in unique_pairs],
+                model=model,
+                max_concurrent=self._get_kg_max_concurrent(kwargs),
+                on_error=kwargs.get("on_error", "IGNORE"),
+                perform_entity_resolution=kwargs.get("perform_entity_resolution", True),
+            )
+
         batch_size = kwargs.get("batch_size", self._BATCH_SIZE)
         pending: list[tuple[str, list[tuple[AI4RAGChunk, list[float]]]]] = []
         pending_count = 0
@@ -433,18 +428,18 @@ class Neo4jGraphStore(BaseVectorStore):
         )
         # Building HNSW from the completed chunk set is substantially faster
         # than maintaining it incrementally while each chunk is written.  Do
-        # not wait here: KG extraction can proceed while Neo4j populates it;
-        # search waits for ONLINE before issuing a vector query.
+        # not wait here: search waits for ONLINE before issuing a vector query.
         self._ensure_kg_schema()
 
-        model = kwargs.get("model", self._foundation_model)
-        if model is not None:
-            self._run_kg_pipeline(
-                chunks=[chunk for chunk, _ in unique_pairs],
-                model=model,
-                max_concurrent=self._get_kg_max_concurrent(kwargs),
-                on_error=kwargs.get("on_error", "IGNORE"),
-                perform_entity_resolution=kwargs.get("perform_entity_resolution", True),
+        if graphs:
+            started_at = perf_counter()
+            kg_writer = _CanonicalKGWriter(self._driver, self._config.database, self._collection_name)
+            kg_writer.write_graphs(graphs)
+            logger.info(
+                "KG graph write for %d chunks completed in %.2fs (collection=%s).",
+                len(graphs),
+                perf_counter() - started_at,
+                self._collection_name,
             )
 
     def _get_kg_max_concurrent(self, kwargs: Mapping[str, Any]) -> int:
@@ -465,11 +460,16 @@ class Neo4jGraphStore(BaseVectorStore):
         max_concurrent: int = DEFAULT_KG_EXTRACTION_CONCURRENCY,
         on_error: str = "IGNORE",
         perform_entity_resolution: bool = True,
-    ) -> None:
-        """Extract one canonical chunk per request and write the graphs separately."""
+    ) -> list[tuple[str, Neo4jGraph]]:
+        """Extract one canonical chunk per request and return the graphs to persist.
+
+        This method only performs extraction; it never writes to Neo4j.  The
+        caller persists the canonical chunks and the returned graphs together
+        once extraction has completed, so a degraded run leaves nothing behind.
+        """
         chunks = [chunk for chunk in chunks if chunk.text.strip()]
         if not chunks:
-            return
+            return []
         self._kg_extraction_degraded = False
 
         logger.info(
@@ -480,7 +480,6 @@ class Neo4jGraphStore(BaseVectorStore):
         )
         pipeline_started_at = perf_counter()
 
-        kg_writer = _CanonicalKGWriter(self._driver, self._config.database, self._collection_name)
         recording_mode = self._kg_extraction_config["response_format"]
         response_format = (
             kg_extraction_json_schema_response_format(self._kg_extraction_config)
@@ -496,7 +495,7 @@ class Neo4jGraphStore(BaseVectorStore):
             sdk_max_retries=self._kg_extraction_config["sdk_max_retries"],
         )
 
-        async def _run_all() -> None:  # pylint: disable=too-many-locals,too-many-statements
+        async def _run_all() -> list[tuple[str, Neo4jGraph]]:  # pylint: disable=too-many-locals,too-many-statements
             sem = asyncio.Semaphore(max_concurrent)
             extracted_graphs: list[tuple[str, Neo4jGraph]] = []
             extracted_graphs_lock = asyncio.Lock()
@@ -603,9 +602,6 @@ class Neo4jGraphStore(BaseVectorStore):
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
-                # Persist what succeeded before surfacing a breaker failure, so a retry
-                # does not re-pay for chunks that were already extracted.
-                kg_writer.write_graphs(extracted_graphs)
             skipped_count = len(skipped_chunk_ids)
             if skipped_count >= len(chunks):
                 self._kg_extraction_degraded = True
@@ -648,9 +644,11 @@ class Neo4jGraphStore(BaseVectorStore):
                     self._kg_extraction_config["max_skipped_chunks"],
                 )
 
+            return extracted_graphs
+
         try:
             with _suppress_neo4j_graphrag_info_logs():
-                asyncio.run(_run_all())
+                graphs = asyncio.run(_run_all())
         except _KGExtractionDegradedError:
             raise
         except RuntimeError as exc:
@@ -669,18 +667,16 @@ class Neo4jGraphStore(BaseVectorStore):
         llm_calls, llm_elapsed_seconds, llm_format_repairs = llm.metrics
         llm_retries, llm_failed_calls = llm.retry_metrics
         logger.info(
-            "KG phases for collection=%s: LLM=%d calls/%.2fs/%d response repairs/%d retries/%d failed requests, "
-            "graph writes=%.2fs.",
+            "KG phases for collection=%s: LLM=%d calls/%.2fs/%d response repairs/%d retries/%d failed requests.",
             self._collection_name,
             llm_calls,
             llm_elapsed_seconds,
             llm_format_repairs,
             llm_retries,
             llm_failed_calls,
-            kg_writer.write_elapsed_seconds,
         )
         logger.info(
-            "KG extraction and graph persistence completed in %.2fs (collection=%s).",
+            "KG extraction completed in %.2fs (collection=%s).",
             perf_counter() - pipeline_started_at,
             self._collection_name,
         )
@@ -690,6 +686,8 @@ class Neo4jGraphStore(BaseVectorStore):
             len(chunks),
             self._collection_name,
         )
+
+        return graphs
 
     def _build_kg_extraction_prompt(self, chunks: list[AI4RAGChunk]) -> str:
         """Build the strict, provenance-preserving extraction request."""

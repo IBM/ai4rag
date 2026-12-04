@@ -537,8 +537,8 @@ class TestIndexRegistrationBeforeGeneration:
         ]
         assert reused == ["Using index ai4rag_built."]
 
-    def test_failed_indexing_keeps_persisted_chunks_reusable(self, mocker):
-        """A degraded KG extraction must not force a rebuild of the chunks."""
+    def test_degraded_kg_indexing_is_not_reused(self, mocker):
+        """A degraded KG extraction persists nothing, so the next pattern rebuilds."""
         experiment = _build_experiment()
         store = MagicMock()
         store.collection_name = "ai4rag_partial"
@@ -553,7 +553,7 @@ class TestIndexRegistrationBeforeGeneration:
         with pytest.raises(IndexingError):
             experiment.run_single_evaluation(self._params())
 
-        assert experiment.results.collection_names == ["ai4rag_partial"]
+        assert experiment.results.collection_names == []
 
     def test_failed_indexing_before_chunks_persisted_is_not_reused(self, mocker):
         """A non-KG indexing failure must not advertise a possibly empty collection."""
