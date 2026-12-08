@@ -2000,7 +2000,7 @@ def test_canonical_writer_writes_entities_relationships_and_links():
     calls[0].args[0](entity_tx, calls[0].args[1], calls[0].args[2])
     entity_query = entity_tx.run.call_args.args[0]
     assert "apoc.merge.node" in entity_query
-    assert "apoc.merge.node([`__Entity__`]" in entity_query
+    assert "apoc.merge.node(['__Entity__']" in entity_query
     assert "apoc.create.addLabels(node, row.labels)" in entity_query
     assert "ai4rag_entity_key" in entity_query
     assert "UNWIND row.chunk_ids AS chunk_id" in entity_query

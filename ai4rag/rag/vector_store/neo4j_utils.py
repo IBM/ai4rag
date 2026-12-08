@@ -740,7 +740,7 @@ class _CanonicalKGWriter:
         # Merge by canonical key only; label casing must not split one entity.
         tx.run(
             "UNWIND $rows AS row "
-            f"CALL apoc.merge.node([`{_SCHEMA.ENTITY_LABEL}`], {{{_SCHEMA.ENTITY_KEY}: row.key}}, {{}}) YIELD node "
+            f"CALL apoc.merge.node(['{_SCHEMA.ENTITY_LABEL}'], {{{_SCHEMA.ENTITY_KEY}: row.key}}, {{}}) YIELD node "
             f"SET node += row.properties, node.{_SCHEMA.ENTITY_KEY} = row.key "
             "WITH node, row "
             "CALL apoc.create.addLabels(node, row.labels) YIELD node AS labeled "
