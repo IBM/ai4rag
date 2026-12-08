@@ -85,11 +85,6 @@ class ExperimentResults:
     def __init__(self):
         self.evaluations: list[EvaluationResult] = []
         self.evaluation_data: list[list[EvaluationData]] = []
-        # Indexing parameters are recorded as soon as an index is built, before
-        # retrieval or evaluation can fail. A pattern that fails afterwards
-        # therefore still advertises its collection for reuse, instead of
-        # forcing the next candidate with identical indexing parameters to
-        # rebuild the index from scratch.
         self._collections: list[tuple[dict[str, Any], str]] = []
 
     def __len__(self) -> int:

@@ -554,10 +554,6 @@ class AI4RAGExperiment:
 
         with vector_store:
             self._ensure_index(vector_store, chunking_params, embedding_model_id=embedding_model.model_id)
-            # Record the built index so a later failure in the same pattern does
-            # not force a rebuild. A failed indexing (including a degraded KG
-            # extraction, which now persists nothing) never reaches this line, so
-            # the next pattern rebuilds the collection from scratch.
             self.results.register_collection(
                 indexing_params=indexing_params,
                 collection_name=collection_name,
