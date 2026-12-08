@@ -8,6 +8,7 @@ import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -43,6 +44,7 @@ from ai4rag.rag.vector_store.neo4j_utils import (
     KG_LLM_RETRY_MAX_BACKOFF_SECONDS,
     KG_MAX_ENTITIES_PER_CHUNK,
     KG_MAX_RELATIONSHIPS_PER_CHUNK,
+    KGExtractionAbortedError,
     _build_graph_retrieval_query,
     _CanonicalKGWriter,
     _EmbedderAdapter,
@@ -119,7 +121,7 @@ def test_llm_adapter_accepts_base_foundation_model_message_response():
 
     assert response.content == '{"chunks": []}'
     assert isinstance(adapter, LLMInterfaceV2)
-    model.chat.assert_called_once_with([{"role": "user", "content": "Extract entities."}])
+    model.chat.assert_called_once_with([{"role": "user", "content": "Extract entities."}], fallback_on_timeout=False)
 
 
 def test_llm_adapter_can_override_the_completion_limit_for_entity_extraction():
@@ -129,7 +131,11 @@ def test_llm_adapter_can_override_the_completion_limit_for_entity_extraction():
 
     _LLMAdapter(model, max_completion_tokens=1024).invoke([{"role": "user", "content": "Extract entities."}])
 
-    model.chat.assert_called_once_with([{"role": "user", "content": "Extract entities."}], max_completion_tokens=1024)
+    model.chat.assert_called_once_with(
+        [{"role": "user", "content": "Extract entities."}],
+        fallback_on_timeout=False,
+        max_completion_tokens=1024,
+    )
 
 
 def test_llm_adapter_requests_a_json_object_response():
@@ -142,7 +148,9 @@ def test_llm_adapter_requests_a_json_object_response():
     )
 
     model.chat.assert_called_once_with(
-        [{"role": "user", "content": "Extract entities."}], response_format=KG_EXTRACTION_JSON_OBJECT_RESPONSE_FORMAT
+        [{"role": "user", "content": "Extract entities."}],
+        fallback_on_timeout=False,
+        response_format=KG_EXTRACTION_JSON_OBJECT_RESPONSE_FORMAT,
     )
 
 
@@ -992,6 +1000,30 @@ class TestAddDocuments:
 
         assert request_sizes == [1, 1]
 
+    @pytest.mark.parametrize(
+        "content",
+        [
+            '{"chunks": [{"chunk_id": "c0"}]}',
+            '{"chunks": [{"nodes": "not-a-list", "relationships": []}]}',
+            '{"chunks": [{"nodes": [{"label": "Person"}], "relationships": []}]}',
+            '{"chunks": ["not-an-object"]}',
+        ],
+    )
+    def test_kg_pipeline_skips_structurally_invalid_chunk_entries(
+        self, mock_driver_cls, mock_embedding, neo4j_config, content
+    ):
+        """Malformed entries must not be mistaken for a valid empty extraction."""
+        store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
+
+        async def run_pipeline(_, _prompt, _completion_limit):
+            return SimpleNamespace(content=content)
+
+        with patch.object(_LLMAdapter, "ainvoke_with_completion_limit", run_pipeline):
+            with pytest.raises(_KGExtractionDegradedError):
+                store._run_kg_pipeline(self._make_chunks(1), MagicMock(), perform_entity_resolution=False)
+
+        assert store.is_kg_extraction_degraded
+
     def test_kg_pipeline_treats_an_omitted_single_chunk_response_as_entity_free(
         self, mock_driver_cls, mock_embedding, neo4j_config, caplog
     ):
@@ -1247,7 +1279,6 @@ class TestAddDocuments:
 # search — vector mode
 # ---------------------------------------------------------------------------
 
-_CYPHER_RETRIEVER_PATH = "ai4rag.rag.vector_store.neo4j.VectorCypherRetriever"
 _VECTOR_RETRIEVER_PATH = "ai4rag.rag.vector_store.neo4j.VectorRetriever"
 
 
@@ -1487,6 +1518,22 @@ class TestKGExtractionResilience:
 
         view.assert_called_once_with(model, 1)
 
+    def test_adapter_stops_retrying_once_the_caller_aborts(self, _mock_driver_cls):
+        model = MagicMock(model_id="test-model")
+        abort_event = Event()
+
+        def fail_and_abort(*_args, **_kwargs):
+            abort_event.set()
+            raise _HttpStatusError(503)
+
+        model.chat.side_effect = fail_and_abort
+        adapter = _LLMAdapter(model, max_retries=5, retry_base_seconds=60.0, abort_event=abort_event)
+
+        with pytest.raises(KGExtractionAbortedError):
+            adapter.invoke([{"role": "user", "content": "Extract entities."}])
+
+        assert model.chat.call_count == 1
+
     def test_breaker_aborts_extraction_after_repeated_rate_limits(self, mock_driver_cls, mock_embedding, neo4j_config):
         store = Neo4jGraphStore(
             mock_embedding,
@@ -1564,40 +1611,36 @@ class TestSearchGraph:
         assert len(create_calls) == 1
         assert len(wait_calls) == 1
 
-    def test_uses_cypher_retriever_with_collection_index(self, mock_driver_cls, mock_embedding, neo4j_config):
+    def test_uses_collection_index_for_graph_expansion(self, mock_driver_cls, mock_embedding, neo4j_config):
         store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
 
-        with patch(_CYPHER_RETRIEVER_PATH) as mock_cr_cls:
-            mock_cr_cls.return_value.search.return_value = _make_retriever_result([])
+        with patch.object(store, "_execute_graph_query", return_value=[]) as graph_query:
             store.search("q", k=2, search_mode="graph")
 
-        _, init_kwargs = mock_cr_cls.call_args
-        assert init_kwargs["index_name"] == "ai4rag_col__embedding"
-        mock_cr_cls.return_value.search.assert_called_once_with(
-            query_vector=[0.1] * 128, top_k=10, query_params={"col": "ai4rag_col"}
-        )
+        search_query, parameters = graph_query.call_args.args
+        assert "db.index.vector.queryNodes" in search_query
+        assert parameters["vector_index_name"] == "ai4rag_col__embedding"
+        assert parameters["query_vector"] == [0.1] * 128
+        assert parameters["top_k"] == 10
+        assert parameters["col"] == "ai4rag_col"
 
     def test_retrieval_query_does_not_expand_sequential_neighbors(self, mock_driver_cls, mock_embedding, neo4j_config):
         store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
 
-        with patch(_CYPHER_RETRIEVER_PATH) as mock_cr_cls:
-            mock_cr_cls.return_value.search.return_value = _make_retriever_result([])
+        with patch.object(store, "_execute_graph_query", return_value=[]) as graph_query:
             store.search("q", k=1, search_mode="graph")
 
-        _, init_kwargs = mock_cr_cls.call_args
-        assert "NEXT_CHUNK" not in init_kwargs["retrieval_query"]
-        assert "node.collection = $col" in init_kwargs["retrieval_query"]
+        search_query = graph_query.call_args.args[0]
+        assert "NEXT_CHUNK" not in search_query
+        assert "node.collection = $col" in search_query
 
     def test_graph_search_passes_collection_param(self, mock_driver_cls, mock_embedding, neo4j_config):
         store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_kg2")
 
-        with patch(_CYPHER_RETRIEVER_PATH) as mock_cr_cls:
-            mock_cr_cls.return_value.search.return_value = _make_retriever_result([])
+        with patch.object(store, "_execute_graph_query", return_value=[]) as graph_query:
             store.search("q", k=1, search_mode="graph")
 
-        mock_cr_cls.return_value.search.assert_called_once_with(
-            query_vector=[0.1] * 128, top_k=10, query_params={"col": "ai4rag_kg2"}
-        )
+        assert graph_query.call_args.args[1]["col"] == "ai4rag_kg2"
 
     def test_graph_expansion_maps_heap_exhaustion_to_memory_error(self, mock_driver_cls, mock_embedding, neo4j_config):
         store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
@@ -1605,16 +1648,14 @@ class TestSearchGraph:
         class _HeapExhausted(Exception):
             code = "Neo4j.TransientError.General.OutOfMemoryError"
 
-        with patch(_CYPHER_RETRIEVER_PATH) as mock_cr_cls:
-            mock_cr_cls.return_value.search.side_effect = _HeapExhausted("Java heap space")
+        with patch.object(store, "_execute_graph_query", side_effect=_HeapExhausted("Java heap space")):
             with pytest.raises(Neo4jMemoryError, match="entity_relationship_hops"):
                 store.search("q", k=1, search_mode="graph", entity_relationship_hops=2)
 
     def test_graph_expansion_propagates_other_failures(self, mock_driver_cls, mock_embedding, neo4j_config):
         store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
 
-        with patch(_CYPHER_RETRIEVER_PATH) as mock_cr_cls:
-            mock_cr_cls.return_value.search.side_effect = RuntimeError("boom")
+        with patch.object(store, "_execute_graph_query", side_effect=RuntimeError("boom")):
             with pytest.raises(RuntimeError, match="boom"):
                 store.search("q", k=1, search_mode="graph")
 
@@ -1624,43 +1665,49 @@ class TestSearchGraph:
 
         with (
             patch.object(mock_embedding, "embed_query", return_value=vector) as embed_query,
-            patch(_CYPHER_RETRIEVER_PATH) as mock_cr_cls,
+            patch.object(store, "_execute_graph_query", return_value=[]) as graph_query,
             patch(_VECTOR_RETRIEVER_PATH) as mock_vr_cls,
         ):
-            mock_cr_cls.return_value.search.return_value = _make_retriever_result([])
             mock_vr_cls.return_value.search.return_value = _make_retriever_result([])
             store.search("q", k=1, search_mode="graph")
 
         embed_query.assert_called_once_with("q")
-        assert mock_cr_cls.return_value.search.call_args.kwargs["query_vector"] == vector
+        assert graph_query.call_args.args[1]["query_vector"] == vector
         assert mock_vr_cls.return_value.search.call_args.kwargs["query_vector"] == vector
 
     def test_retrieval_query_contains_entity_expansion(self, mock_driver_cls, mock_embedding, neo4j_config):
         store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
 
-        with patch(_CYPHER_RETRIEVER_PATH) as mock_cr_cls:
-            mock_cr_cls.return_value.search.return_value = _make_retriever_result([])
+        with patch.object(store, "_execute_graph_query", return_value=[]) as graph_query:
             store.search("q", k=1, search_mode="graph", include_entity_neighbors=True)
 
-        _, init_kwargs = mock_cr_cls.call_args
-        assert "__Entity__" in init_kwargs["retrieval_query"]
-        assert "FROM_CHUNK" in init_kwargs["retrieval_query"]
-        assert "ent_nb.collection = $col" in init_kwargs["retrieval_query"]
-        assert "NEXT_CHUNK" not in init_kwargs["retrieval_query"]
+        search_query = graph_query.call_args.args[0]
+        assert "__Entity__" in search_query
+        assert "FROM_CHUNK" in search_query
+        assert "ent_nb.collection = $col" in search_query
+        assert "NEXT_CHUNK" not in search_query
 
     def test_returns_chunks_from_graph_search(self, mock_driver_cls, mock_embedding, neo4j_config):
         store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
 
-        item = MagicMock()
-        item.content = "seed text with context"
-        item.metadata = {"score": 0.88}
-        with patch(_CYPHER_RETRIEVER_PATH) as mock_cr_cls:
-            mock_cr_cls.return_value.search.return_value = _make_retriever_result([item])
+        record = {"text": "seed text with context", "metadata": None, "score": 0.88}
+        with patch.object(store, "_execute_graph_query", return_value=[record]):
             results = store.search("q", k=1, search_mode="graph")
 
         assert len(results) == 1
         assert isinstance(results[0], AI4RAGChunk)
         assert results[0].text == "seed text with context"
+
+    def test_graph_query_execution_uses_an_auto_commit_read(self, mock_driver_cls, mock_embedding, neo4j_config):
+        store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
+        session = mock_driver_cls.return_value.session.return_value.__enter__.return_value
+        session.run.return_value = ["record"]
+
+        records = store._execute_graph_query("RETURN 1", {"col": "ai4rag_col"})
+
+        assert records == ["record"]
+        mock_driver_cls.return_value.session.assert_called_with(database="neo4j", default_access_mode=neo4j.READ_ACCESS)
+        session.run.assert_called_once_with("RETURN 1", {"col": "ai4rag_col"})
 
     def test_vector_route_preserves_chunk_document_metadata(self, mock_driver_cls, mock_embedding, neo4j_config):
         store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
@@ -1953,6 +2000,8 @@ def test_canonical_writer_writes_entities_relationships_and_links():
     calls[0].args[0](entity_tx, calls[0].args[1], calls[0].args[2])
     entity_query = entity_tx.run.call_args.args[0]
     assert "apoc.merge.node" in entity_query
+    assert "apoc.merge.node([`__Entity__`]" in entity_query
+    assert "apoc.create.addLabels(node, row.labels)" in entity_query
     assert "ai4rag_entity_key" in entity_query
     assert "UNWIND row.chunk_ids AS chunk_id" in entity_query
     assert "FROM_CHUNK" in entity_query
@@ -1962,6 +2011,21 @@ def test_canonical_writer_writes_entities_relationships_and_links():
     assert "apoc.merge.relationship" in relationship_tx.run.call_args.args[0]
 
     assert writer.write_elapsed_seconds >= 0.0
+
+
+def test_canonical_writer_uses_one_identity_for_label_case_variants():
+    """Case-variant labels must not split one entity into a constraint violation."""
+    driver = MagicMock()
+    writer = _make_canonical_writer(driver)
+    writer.write_graphs([("c1", Neo4jGraph(nodes=[Neo4jNode(id="a", label="Person", properties={"name": "Ada"})]))])
+    writer.write_graphs([("c2", Neo4jGraph(nodes=[Neo4jNode(id="a", label="PERSON", properties={"name": "Ada"})]))])
+
+    calls = driver.session.return_value.__enter__.return_value.execute_write.call_args_list
+    node_rows = [call.args[1][0] for call in calls if call.args[1]]
+
+    assert node_rows[0]["key"] == node_rows[1]["key"]
+    assert node_rows[0]["labels"] == ["Person", "__Entity__"]
+    assert node_rows[1]["labels"] == ["PERSON", "__Entity__"]
 
 
 def test_canonical_writer_batches_large_flushes():

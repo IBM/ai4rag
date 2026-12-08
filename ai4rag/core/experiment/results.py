@@ -9,6 +9,21 @@ from ai4rag import logger
 from ai4rag.evaluator.base_evaluator import EvaluationData, EvaluationMetricsResult
 
 
+def _reuse_signature(indexing_params: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Return the subset of *indexing_params* that decides collection identity."""
+    if not isinstance(indexing_params, dict):
+        return indexing_params
+    knowledge_graph = indexing_params.get("knowledge_graph")
+    if not isinstance(knowledge_graph, dict):
+        return indexing_params
+    return {
+        **indexing_params,
+        "knowledge_graph": {
+            key: value for key, value in knowledge_graph.items() if key != "effective_extraction_config"
+        },
+    }
+
+
 @dataclass(frozen=True)
 class EvaluationResult:
     """
@@ -44,6 +59,7 @@ class EvaluationResult:
         Agent trajectories for the evaluated cases. Full trajectories are kept
         once per pattern and are written to a dedicated artifact rather than
         embedded in every evaluation record.
+
     """
 
     pattern_name: str
@@ -129,7 +145,8 @@ class ExperimentResults:
         collection_name : str
             Name of the collection/index in the vector store.
         """
-        if any(known_params == indexing_params for known_params, _collection in self._collections):
+        signature = _reuse_signature(indexing_params)
+        if any(_reuse_signature(known_params) == signature for known_params, _collection in self._collections):
             return
         self._collections.append((indexing_params, collection_name))
 
@@ -154,8 +171,9 @@ class ExperimentResults:
         float | None
             The final score of the evaluation if it exists, otherwise None.
         """
+        signature = _reuse_signature(indexing_params)
         for evaluation in self.evaluations:
-            if evaluation.indexing_params == indexing_params and evaluation.rag_params == rag_params:
+            if _reuse_signature(evaluation.indexing_params) == signature and evaluation.rag_params == rag_params:
                 return evaluation.final_score
         return None
 
@@ -175,11 +193,12 @@ class ExperimentResults:
         str | None
             The collection name of the index if it exists, otherwise None.
         """
+        signature = _reuse_signature(indexing_params)
         for known_params, collection_name in self._collections:
-            if known_params == indexing_params:
+            if _reuse_signature(known_params) == signature:
                 return collection_name
         for evaluation in self.evaluations:
-            if evaluation.indexing_params == indexing_params:
+            if _reuse_signature(evaluation.indexing_params) == signature:
                 return evaluation.collection
         return None
 

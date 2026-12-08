@@ -399,6 +399,28 @@ class TestExperimentResultsCollectionExists:
         assert results.get_existing_collection(indexing_params) == "ai4rag_first"
         assert results.collection_names == ["ai4rag_first"]
 
+    def test_effective_extraction_config_is_ignored_by_reuse_lookups(self):
+        """Execution-only KG settings must not change collection identity."""
+        results = ExperimentResults()
+        stored = {
+            "chunking": {"chunking_method": "recursive", "chunk_size": 1024, "chunk_overlap": 64},
+            "knowledge_graph": {
+                "extraction_config": {"mode": "constrained"},
+                "effective_extraction_config": {"mode": "constrained", "max_concurrent": 4},
+            },
+        }
+        query = {
+            "chunking": {"chunking_method": "recursive", "chunk_size": 1024, "chunk_overlap": 64},
+            "knowledge_graph": {
+                "extraction_config": {"mode": "constrained"},
+                "effective_extraction_config": {"mode": "constrained", "max_concurrent": 8},
+            },
+        }
+
+        results.register_collection(indexing_params=stored, collection_name="ai4rag_graph")
+
+        assert results.get_existing_collection(query) == "ai4rag_graph"
+
 
 class TestExperimentResultsProperties:
     """Test suite for ExperimentResults properties."""

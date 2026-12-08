@@ -455,8 +455,8 @@ class AI4RAGExperiment:
         # A Neo4j collection contains LLM-extracted entities and relationships,
         # not only chunk embeddings.  Those graph contents vary with the model
         # and extraction settings, so they must participate in the collection
-        # reuse key as well.
-        if self.vector_store_config.provider == "neo4j":
+        # reuse key as well. Vector-mode collections must not satisfy this lookup.
+        if self.vector_store_config.provider == "neo4j" and search_mode == "graph":
             # Canonicalize exactly as the store will (defaults applied, taxonomy
             # coerced to tuples) so equivalent configs such as ``None``, a bare
             # ``{"mode": "constrained"}`` and an explicit-defaults dict all map to
@@ -471,6 +471,7 @@ class AI4RAGExperiment:
                 # Execution-only knobs (concurrency, retries, breaker) never
                 # change the extracted graph, so they stay out of the reuse key.
                 "extraction_config": content_kg_extraction_config(extraction_config),
+                "effective_extraction_config": extraction_config,
             }
 
         logger.info("Using indexing params: %s", indexing_params)

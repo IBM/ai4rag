@@ -10,7 +10,7 @@ import hashlib
 import json
 import random
 from collections.abc import Mapping
-from threading import Lock
+from threading import Event, Lock
 from time import perf_counter, sleep
 from typing import Any
 
@@ -73,6 +73,7 @@ __all__ = [
     "is_rate_limit_llm_error",
     "is_retryable_llm_error",
     "KG_EXTRACTION_EXECUTION_KEYS",
+    "KGExtractionAbortedError",
     "kg_extraction_json_schema_response_format",
     "kg_retry_delay_seconds",
 ]
@@ -80,6 +81,10 @@ __all__ = [
 
 # One statement per flush; rows are already deduplicated before batching.
 _KG_WRITE_BATCH_SIZE = 1000
+
+
+class KGExtractionAbortedError(RuntimeError):
+    """A KG extraction call stopped retrying because the caller aborted the run."""
 
 
 # Cap KG extraction output high enough that a dense chunk's constrained graph
@@ -386,6 +391,7 @@ class _LLMAdapter(_NeoLLMInterface):  # type: ignore[misc]  # pylint: disable=to
         max_retries: int = DEFAULT_KG_LLM_MAX_RETRIES,
         retry_base_seconds: float = DEFAULT_KG_LLM_RETRY_BASE_SECONDS,
         sdk_max_retries: int = DEFAULT_KG_LLM_SDK_MAX_RETRIES,
+        abort_event: Event | None = None,
     ) -> None:
         if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
             raise ValueError("max_retries must be a non-negative integer.")
@@ -409,6 +415,8 @@ class _LLMAdapter(_NeoLLMInterface):  # type: ignore[misc]  # pylint: disable=to
         self._retries = 0
         self._failed_calls = 0
         self._metrics_lock = Lock()
+        # Set when the breaker trips so worker-thread retries stop between attempts.
+        self._abort_event = abort_event
 
     def invoke(
         self,
@@ -474,10 +482,13 @@ class _LLMAdapter(_NeoLLMInterface):  # type: ignore[misc]  # pylint: disable=to
         """
         attempts = self._max_retries + 1
         for attempt in range(attempts):
+            if self._abort_event is not None and self._abort_event.is_set():
+                raise KGExtractionAbortedError("KG extraction aborted before the next retry attempt.")
             with self._metrics_lock:
                 self._calls += 1
             try:
-                return self._model.chat(input, **model_kwargs)[0]
+                # One counted attempt must map to one HTTP request.
+                return self._model.chat(input, fallback_on_timeout=False, **model_kwargs)[0]
             except Exception as exc:  # pylint: disable=broad-except
                 if attempt + 1 >= attempts or not is_retryable_llm_error(exc):
                     with self._metrics_lock:
@@ -496,7 +507,11 @@ class _LLMAdapter(_NeoLLMInterface):  # type: ignore[misc]  # pylint: disable=to
                     attempts,
                     self._model.model_id,
                 )
-                sleep(delay)
+                if self._abort_event is not None:
+                    if self._abort_event.wait(delay):
+                        raise KGExtractionAbortedError("KG extraction aborted while waiting to retry.") from exc
+                else:
+                    sleep(delay)
         raise RuntimeError("KG extraction retry loop exited without a response.")
 
     def _log_stop_reason(self, response: Any) -> None:
@@ -721,14 +736,18 @@ class _CanonicalKGWriter:
     def _write_entity_batch_tx(tx: neo4j.Transaction, rows: list[dict[str, Any]], collection_name: str) -> None:
         # Entities and their FROM_CHUNK provenance links share one transaction:
         # the links need no other input than the freshly merged node.
+        #
+        # Merge by canonical key only; label casing must not split one entity.
         tx.run(
             "UNWIND $rows AS row "
-            f"CALL apoc.merge.node(row.labels, {{{_SCHEMA.ENTITY_KEY}: row.key}}, {{}}) YIELD node "
+            f"CALL apoc.merge.node([`{_SCHEMA.ENTITY_LABEL}`], {{{_SCHEMA.ENTITY_KEY}: row.key}}, {{}}) YIELD node "
             f"SET node += row.properties, node.{_SCHEMA.ENTITY_KEY} = row.key "
-            "SET node.ai4rag_kg_collections = CASE "
-            "WHEN $col IN COALESCE(node.ai4rag_kg_collections, []) THEN node.ai4rag_kg_collections "
-            "ELSE COALESCE(node.ai4rag_kg_collections, []) + $col END "
             "WITH node, row "
+            "CALL apoc.create.addLabels(node, row.labels) YIELD node AS labeled "
+            "SET labeled.ai4rag_kg_collections = CASE "
+            "WHEN $col IN COALESCE(labeled.ai4rag_kg_collections, []) THEN labeled.ai4rag_kg_collections "
+            "ELSE COALESCE(labeled.ai4rag_kg_collections, []) + $col END "
+            "WITH labeled AS node, row "
             "UNWIND row.chunk_ids AS chunk_id "
             f"MATCH (c:`{collection_name}`:{_SCHEMA.CHUNK_LABEL} "
             f"{{{_SCHEMA.COLLECTION}: $col, {_SCHEMA.ID}: chunk_id}}) "
@@ -765,7 +784,7 @@ def _build_graph_retrieval_query(
     entity_relationship_hops: int = 1,
     relationship_neighbor_limit: int = 5,
 ) -> str:
-    """Build the Cypher retrieval query for :class:`VectorCypherRetriever`.
+    """Build the Cypher retrieval query used for graph expansion.
 
     The query receives seed ``Chunk`` nodes from vector search, ranks their
     graph neighbors by query similarity and graph support, then returns

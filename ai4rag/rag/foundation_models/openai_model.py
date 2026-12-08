@@ -65,18 +65,26 @@ class OpenAIFoundationModel(BaseFoundationModel[OpenAI, dict[str, Any] | OpenAIM
 
         On ``APITimeoutError``, retries once with a 20-minute timeout
         and no client-level retries to accommodate slow (CPU-deployed)
-        models.
+        models. Callers that own their retry budget can pass
+        ``fallback_on_timeout=False`` so every attempt is a single HTTP
+        request.
 
         Parameters
         ----------
         messages : list[MessageTyped]
             Messages to be included in the chat completion.
+        **kwargs : Any
+            Provider-specific request options. ``fallback_on_timeout``
+            (default ``True``) controls whether a timed-out request is retried
+            once with an extended timeout; it is consumed here rather than
+            forwarded to the API.
 
         Returns
         -------
         list[MessageTyped]
             Chat response choices from the model.
         """
+        fallback_on_timeout = kwargs.pop("fallback_on_timeout", True)
         chat_params = {
             "max_completion_tokens": self.params.max_completion_tokens,
             "temperature": self.params.temperature,
@@ -85,6 +93,8 @@ class OpenAIFoundationModel(BaseFoundationModel[OpenAI, dict[str, Any] | OpenAIM
         try:
             return self.client.chat.completions.create(model=self.model_id, messages=messages, **chat_params).choices
         except APITimeoutError:
+            if not fallback_on_timeout:
+                raise
             logger.warning(
                 "Chat request timed out. Retrying with %.0fs timeout (no retries).",
                 _FALLBACK_TIMEOUT,

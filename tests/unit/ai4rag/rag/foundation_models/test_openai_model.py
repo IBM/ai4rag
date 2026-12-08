@@ -3,7 +3,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # -----------------------------------------------------------------------------
 
+from unittest.mock import MagicMock
+
+import httpx
 import pytest
+from openai import APITimeoutError
 from pydantic import ValidationError
 
 from ai4rag.rag.foundation_models.openai_model import (
@@ -78,6 +82,23 @@ class TestModelParameters:
         params = OpenAIModelParameters(temperature=0)
         assert params.temperature == 0.0
         assert isinstance(params.temperature, float)
+
+
+class TestChatTimeoutFallback:
+    @staticmethod
+    def _timeout_error() -> APITimeoutError:
+        return APITimeoutError(request=httpx.Request("POST", "http://localhost"))
+
+    def test_fallback_can_be_disabled_for_callers_that_own_their_retries(self):
+        client = MagicMock()
+        client.chat.completions.create.side_effect = self._timeout_error()
+        model = OpenAIFoundationModel(client=client, model_id="test-model")
+
+        with pytest.raises(APITimeoutError):
+            model.chat([{"role": "user", "content": "Extract entities."}], fallback_on_timeout=False)
+
+        client.chat.completions.create.assert_called_once()
+        client.with_options.assert_not_called()
 
     @pytest.mark.parametrize(
         "max_tokens, temp",

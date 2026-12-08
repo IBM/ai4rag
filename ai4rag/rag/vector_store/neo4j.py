@@ -11,7 +11,7 @@ from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields
-from threading import Lock
+from threading import Event, Lock
 from time import perf_counter
 from typing import Any
 
@@ -19,8 +19,9 @@ import neo4j
 from docling_core.types.doc import DoclingDocument
 from neo4j_graphrag.components.text_splitters.fixed_size_splitter import FixedSizeSplitter
 from neo4j_graphrag.components.types import Neo4jGraph
-from neo4j_graphrag.retrievers import VectorCypherRetriever, VectorRetriever
-from neo4j_graphrag.types import RetrieverResultItem
+from neo4j_graphrag.neo4j_queries import get_search_query
+from neo4j_graphrag.retrievers import VectorRetriever
+from neo4j_graphrag.types import RetrieverResultItem, SearchType
 
 from ai4rag import logger
 from ai4rag.rag.chunking.chunk import AI4RAGChunk
@@ -39,6 +40,7 @@ from ai4rag.rag.vector_store.neo4j_schema import (
 )
 from ai4rag.rag.vector_store.neo4j_utils import (
     DEFAULT_KG_EXTRACTION_CONCURRENCY,
+    KGExtractionAbortedError,
     _build_graph_retrieval_query,
     _CanonicalKGWriter,
     _collection_vector_index_name,
@@ -486,6 +488,7 @@ class Neo4jGraphStore(BaseVectorStore):
             if recording_mode == "json_schema"
             else KG_EXTRACTION_JSON_OBJECT_RESPONSE_FORMAT
         )
+        extraction_abort = Event()
         llm = _LLMAdapter(
             model,
             max_completion_tokens=self._kg_extraction_config["max_completion_tokens"],
@@ -493,6 +496,7 @@ class Neo4jGraphStore(BaseVectorStore):
             max_retries=self._kg_extraction_config["max_retries"],
             retry_base_seconds=self._kg_extraction_config["retry_base_seconds"],
             sdk_max_retries=self._kg_extraction_config["sdk_max_retries"],
+            abort_event=extraction_abort,
         )
 
         async def _run_all() -> list[tuple[str, Neo4jGraph]]:  # pylint: disable=too-many-locals,too-many-statements
@@ -515,6 +519,7 @@ class Neo4jGraphStore(BaseVectorStore):
                     tripped = consecutive_rate_limits >= breaker_threshold
                     if tripped:
                         rate_limit_breaker.set()
+                        extraction_abort.set()
                 if tripped:
                     self._kg_extraction_degraded = True
                     raise _KGExtractionRateLimitedError(
@@ -551,12 +556,10 @@ class Neo4jGraphStore(BaseVectorStore):
                 try:
                     response = await _request(chunk)
                     await _record_success()
-                    graph = self._parse_kg_extraction_response(response.content, on_error)
+                    graph = self._parse_kg_extraction_response(response.content)
                     if graph is None:
-                        # The response had no usable entry. For a one-chunk
-                        # request that means the model found no entities, which
-                        # is a normal result, so record an entity-free graph and
-                        # keep the chunk.
+                        # Empty ``chunks`` means no entities (valid); invalid
+                        # entries raise and are counted as skipped.
                         logger.info(
                             "KG extraction found no entities for the requested chunk (collection=%s, chunk_id=%s).",
                             self._collection_name,
@@ -579,6 +582,8 @@ class Neo4jGraphStore(BaseVectorStore):
                     )
                 except _KGExtractionRateLimitedError:
                     raise
+                except KGExtractionAbortedError as exc:
+                    raise _abort_error() from exc
                 except Exception as exc:  # pylint: disable=broad-except
                     if is_rate_limit_llm_error(exc):
                         await _record_rate_limit()
@@ -751,13 +756,12 @@ class Neo4jGraphStore(BaseVectorStore):
         )
 
     @staticmethod
-    def _parse_kg_extraction_response(content: str, on_error: str) -> Neo4jGraph | None:
+    def _parse_kg_extraction_response(content: str) -> Neo4jGraph | None:
         """Validate the extraction response for the single chunk sent in the request.
 
-        Extraction sends exactly one chunk per request, so the first usable
-        entry belongs to that chunk regardless of which id (if any) the model
-        echoed back. Returns ``None`` when no entry is usable, which the caller
-        treats as an entity-free chunk.
+        An omitted entry or empty ``nodes``/``relationships`` lists is a valid
+        entity-free chunk. A structurally invalid entry raises
+        :class:`_KGResponseFormatError` so it is skipped under the failure policy.
         """
         try:
             result = json.loads(content)
@@ -767,18 +771,17 @@ class Neo4jGraphStore(BaseVectorStore):
         except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
             raise _KGResponseFormatError("KG extraction response is not valid JSON with a chunks array.") from exc
 
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            try:
-                return Neo4jGraph.model_validate(
-                    {"nodes": entry.get("nodes", []), "relationships": entry.get("relationships", [])}
-                )
-            except ValueError:
-                if on_error == "RAISE":
-                    raise
-                logger.error("KG extraction response has improper graph format for one chunk.")
-        return None
+        if not entries:
+            return None
+        entry = entries[0]
+        if not isinstance(entry, dict):
+            raise _KGResponseFormatError("KG extraction chunk entry must be an object.")
+        if "nodes" not in entry or "relationships" not in entry:
+            raise _KGResponseFormatError("KG extraction chunk entry must include both 'nodes' and 'relationships'.")
+        try:
+            return Neo4jGraph.model_validate({"nodes": entry["nodes"], "relationships": entry["relationships"]})
+        except ValueError as exc:
+            raise _KGResponseFormatError("KG extraction chunk entry has an invalid graph structure.") from exc
 
     def _upsert_doc_groups(self, doc_groups: list[tuple[str, list[tuple[AI4RAGChunk, list[float]]]]]) -> None:
         with self._driver.session(database=self._config.database) as session:
@@ -857,9 +860,9 @@ class Neo4jGraphStore(BaseVectorStore):
             Whether to include similarity scores in the return value.
         search_mode : str, default="graph"
             ``"graph"`` — ANN seed retrieval + entity-based chunk discovery via
-            :class:`neo4j_graphrag.retrievers.VectorCypherRetriever` against the
-            collection-specific vector index (requires extracted entities for
-            graph-neighbor retrieval). Each result remains a single stored chunk.
+            the collection-specific vector index (requires extracted entities
+            for graph-neighbor retrieval). Each result remains a single stored
+            chunk.
         **kwargs : Any
             Graph-mode parameters:
 
@@ -914,7 +917,7 @@ class Neo4jGraphStore(BaseVectorStore):
         k: int,
         **kwargs,
     ) -> list[tuple[AI4RAGChunk, float]]:
-        """Return individual entity/path-linked chunks using VectorCypherRetriever.
+        """Return individual entity/path-linked chunks by expanding graph neighbors.
 
         ``query_vector`` is the already-computed embedding of the search query,
         shared with the direct-vector route.
@@ -948,9 +951,8 @@ class Neo4jGraphStore(BaseVectorStore):
                 },
             )
 
-        retriever = VectorCypherRetriever(
-            driver=self._driver,
-            index_name=_collection_vector_index_name(self._collection_name),
+        search_query, search_params = get_search_query(
+            search_type=SearchType.VECTOR,
             retrieval_query=_build_graph_retrieval_query(
                 include_entity_neighbors,
                 entity_neighbor_limit,
@@ -958,12 +960,20 @@ class Neo4jGraphStore(BaseVectorStore):
                 entity_relationship_hops,
                 relationship_neighbor_limit,
             ),
-            embedder=_EmbedderAdapter(self.embedding_model),
-            result_formatter=_fmt,
-            neo4j_database=self._config.database,
+            node_label=None,
+            embedding_node_property="embedding",
+            embedding_dimension=None,
         )
+        parameters = {
+            "query_vector": query_vector,
+            "top_k": k,
+            "effective_search_ratio": 1,
+            "vector_index_name": _collection_vector_index_name(self._collection_name),
+            "col": self._collection_name,
+        }
+        parameters.update(search_params)
         try:
-            result = retriever.search(query_vector=query_vector, top_k=k, query_params={"col": self._collection_name})
+            records = self._execute_graph_query(search_query, parameters)
         except Exception as exc:
             if not _is_neo4j_memory_error(exc):
                 raise
@@ -987,9 +997,21 @@ class Neo4jGraphStore(BaseVectorStore):
                 AI4RAGChunk(text=item.content, metadata=item.metadata.get("_meta", {})),
                 float(item.metadata.get("score", 0.0)),
             )
-            for item in result.items
+            for item in (_fmt(record) for record in records)
             if item.content
         ]
+
+    def _execute_graph_query(self, query: str, parameters: dict[str, Any]) -> list[Any]:
+        """Execute one graph-expansion read without managed-transaction retries.
+
+        Managed transactions would retry heap exhaustion (``51N36``) before it
+        can be classified; auto-commit reads fail fast.
+        """
+        with self._driver.session(
+            database=self._config.database,
+            default_access_mode=neo4j.READ_ACCESS,
+        ) as session:
+            return list(session.run(query, parameters))
 
     def _search_vector_route(self, query_vector: list[float], k: int) -> list[tuple[AI4RAGChunk, float]]:
         """Return raw semantic chunk evidence without graph expansion."""
