@@ -7,6 +7,28 @@ from typing import Any, Generator
 
 from ai4rag import logger
 from ai4rag.evaluator.base_evaluator import EvaluationData, EvaluationMetricsResult
+from ai4rag.rag.vector_store.neo4j_utils import content_kg_extraction_config
+
+
+def _reuse_signature(indexing_params: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Return the subset of *indexing_params* that decides collection identity."""
+    if not isinstance(indexing_params, dict):
+        return indexing_params
+    knowledge_graph = indexing_params.get("knowledge_graph")
+    if not isinstance(knowledge_graph, dict):
+        return indexing_params
+    normalized_knowledge_graph = {key: value for key, value in knowledge_graph.items() if key != "extraction_config"}
+    effective_config = knowledge_graph.get(
+        "effective_extraction_config",
+        knowledge_graph.get("extraction_config"),
+    )
+    return {
+        **indexing_params,
+        "knowledge_graph": {
+            **normalized_knowledge_graph,
+            "effective_extraction_config": content_kg_extraction_config(effective_config),
+        },
+    }
 
 
 @dataclass(frozen=True)
@@ -44,6 +66,7 @@ class EvaluationResult:
         Agent trajectories for the evaluated cases. Full trajectories are kept
         once per pattern and are written to a dedicated artifact rather than
         embedded in every evaluation record.
+
     """
 
     pattern_name: str
@@ -85,6 +108,7 @@ class ExperimentResults:
     def __init__(self):
         self.evaluations: list[EvaluationResult] = []
         self.evaluation_data: list[list[EvaluationData]] = []
+        self._collections: list[tuple[dict[str, Any], str]] = []
 
     def __len__(self) -> int:
         return len(self.evaluations)
@@ -112,6 +136,26 @@ class ExperimentResults:
         logger.info("Adding evaluation results and evaluation data to training results.")
         self.evaluations.append(evaluation_result)
         self.evaluation_data.append(evaluation_data)
+        self.register_collection(
+            indexing_params=evaluation_result.indexing_params,
+            collection_name=evaluation_result.collection,
+        )
+
+    def register_collection(self, indexing_params: dict[str, Any], collection_name: str) -> None:
+        """Record a built index so it can be reused even if its evaluation fails.
+
+        Parameters
+        ----------
+        indexing_params : dict[str, Any]
+            Indexing settings that produced the collection.
+
+        collection_name : str
+            Name of the collection/index in the vector store.
+        """
+        signature = _reuse_signature(indexing_params)
+        if any(_reuse_signature(known_params) == signature for known_params, _collection in self._collections):
+            return
+        self._collections.append((indexing_params, collection_name))
 
     def evaluation_explored_or_cached(
         self, indexing_params: dict[str, Any], rag_params: dict[str, Any]
@@ -134,8 +178,9 @@ class ExperimentResults:
         float | None
             The final score of the evaluation if it exists, otherwise None.
         """
+        signature = _reuse_signature(indexing_params)
         for evaluation in self.evaluations:
-            if evaluation.indexing_params == indexing_params and evaluation.rag_params == rag_params:
+            if _reuse_signature(evaluation.indexing_params) == signature and evaluation.rag_params == rag_params:
                 return evaluation.final_score
         return None
 
@@ -155,8 +200,12 @@ class ExperimentResults:
         str | None
             The collection name of the index if it exists, otherwise None.
         """
+        signature = _reuse_signature(indexing_params)
+        for known_params, collection_name in self._collections:
+            if _reuse_signature(known_params) == signature:
+                return collection_name
         for evaluation in self.evaluations:
-            if evaluation.indexing_params == indexing_params:
+            if _reuse_signature(evaluation.indexing_params) == signature:
                 return evaluation.collection
         return None
 
@@ -173,6 +222,8 @@ class ExperimentResults:
         ret = set()
         for ev in self.evaluations:
             ret.add(ev.collection)
+        for _, collection_name in self._collections:
+            ret.add(collection_name)
         return list(ret)
 
     def get_best_evaluations(self, k: int | None = None) -> tuple[EvaluationResult, ...]:

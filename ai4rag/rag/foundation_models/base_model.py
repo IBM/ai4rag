@@ -117,4 +117,14 @@ class BaseFoundationModel(Generic[FoundationModelClientT, FoundationModelParamsT
 
     @abstractmethod
     def chat(self, messages: list[MessageTyped], **kwargs) -> list[MessageTyped]:
-        """Chat with the model base on the client capabilities."""
+        """Chat with the model base on the client capabilities.
+
+        Parameters
+        ----------
+        messages : list[MessageTyped]
+            Messages to send to the model.
+        **kwargs : Any
+            Provider-specific request options. Providers that implement a
+            timeout fallback also accept ``fallback_on_timeout`` so callers
+            that own their retry budget can disable it.
+        """

@@ -55,7 +55,9 @@ from ai4rag.rag.vector_store.base_vector_store import BaseVectorStore
 from ai4rag.rag.vector_store.config import BaseVectorStoreConfig, PGVectorConfig
 from ai4rag.rag.vector_store.get_vector_store import get_vector_store
 from ai4rag.rag.vector_store.neo4j import Neo4jGraphRetrievalConfig
-from ai4rag.rag.vector_store.neo4j_utils import DEFAULT_KG_EXTRACTION_MAX_COMPLETION_TOKENS
+from ai4rag.rag.vector_store.neo4j_utils import (
+    _validate_kg_extraction_config,
+)
 from ai4rag.search_space.src.parameter import Parameter
 from ai4rag.search_space.src.search_space import AI4RAGSearchSpace
 from ai4rag.utils.constants import AI4RAGParamNames, ExperimentStep, PreSelectorConstants
@@ -449,21 +451,16 @@ class AI4RAGExperiment:
             },
         }
 
-        # A Neo4j collection contains LLM-extracted entities and relationships,
-        # not only chunk embeddings.  Those graph contents vary with the model
-        # and extraction settings, so they must participate in the collection
-        # reuse key as well.
-        if self.vector_store_config.provider == "neo4j":
-            kg_extraction_config = self.kg_extraction_config or {"mode": "constrained"}
+        # Graph contents are part of a Neo4j collection's identity.
+        if self.vector_store_config.provider == "neo4j" and search_mode == "graph":
+            extraction_config = _validate_kg_extraction_config(self.kg_extraction_config)
             indexing_params["knowledge_graph"] = {
                 "model_id": foundation_model.model_id,
                 "model_params": {
                     "temperature": foundation_model.params.temperature,
-                    "max_completion_tokens": kg_extraction_config.get(
-                        "max_completion_tokens", DEFAULT_KG_EXTRACTION_MAX_COMPLETION_TOKENS
-                    ),
+                    "max_completion_tokens": extraction_config["max_completion_tokens"],
                 },
-                "extraction_config": kg_extraction_config,
+                "effective_extraction_config": extraction_config,
             }
 
         logger.info("Using indexing params: %s", indexing_params)
@@ -547,6 +544,10 @@ class AI4RAGExperiment:
 
         with vector_store:
             self._ensure_index(vector_store, chunking_params, embedding_model_id=embedding_model.model_id)
+            self.results.register_collection(
+                indexing_params=indexing_params,
+                collection_name=collection_name,
+            )
 
             logger.info("Using retriever with parameters: %s", retrieval_params)
 

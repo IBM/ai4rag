@@ -53,8 +53,8 @@ def build_pattern_payload(
         },
         "embedding": indexing_params.get("embedding"),
     }
-    if vector_store_provider == "neo4j" and (knowledge_graph := indexing_params.get("knowledge_graph")) is not None:
-        indexing_payload["graph_extraction"] = knowledge_graph["extraction_config"]
+    if vector_store_provider == "neo4j" and "knowledge_graph" in indexing_params:
+        indexing_payload["graph_extraction"] = indexing_params["knowledge_graph"].get("effective_extraction_config")
 
     # Different evaluators can report a metric with the same name.
     objective = (optimization_metric.name, optimization_metric.evaluator)

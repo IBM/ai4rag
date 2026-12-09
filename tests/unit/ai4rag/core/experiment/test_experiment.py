@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pytest
 
-from ai4rag.core.experiment.exception_handler import EvaluationError
+from ai4rag.core.experiment.exception_handler import EvaluationError, IndexingError
 from ai4rag.core.experiment.experiment import AI4RAGExperiment
 from ai4rag.core.experiment.results import EvaluationResult
 from ai4rag.core.experiment.utils import merge_evaluation_results
@@ -25,6 +25,19 @@ from ai4rag.evaluator.llmaj_evaluator import LLMaJEvaluator
 from ai4rag.evaluator.metric import Metrics, RAGMetric
 from ai4rag.evaluator.unitxt_evaluator import UnitxtEvaluator
 from ai4rag.rag.vector_store.config import MilvusLiteConfig
+from ai4rag.rag.vector_store.neo4j import _KGExtractionDegradedError
+from ai4rag.rag.vector_store.neo4j_schema import (
+    DEFAULT_KG_NODE_LABELS,
+    DEFAULT_KG_RELATIONSHIP_TYPES,
+)
+from ai4rag.rag.vector_store.neo4j_utils import (
+    DEFAULT_KG_EXTRACTION_CONCURRENCY,
+    DEFAULT_KG_LLM_MAX_RETRIES,
+    DEFAULT_KG_LLM_RETRY_BASE_SECONDS,
+    DEFAULT_KG_LLM_SDK_MAX_RETRIES,
+    DEFAULT_KG_RATE_LIMIT_BREAKER_THRESHOLD,
+    content_kg_extraction_config,
+)
 from ai4rag.search_space.src.parameter import Parameter
 from ai4rag.search_space.src.search_space import AI4RAGSearchSpace
 from ai4rag.utils.constants import AI4RAGParamNames
@@ -68,13 +81,14 @@ def _make_result(
     )
 
 
-def _build_experiment(evaluators=None, optimization_metric=Metrics.FAITHFULNESS, metrics=None):
+def _build_experiment(evaluators=None, optimization_metric=Metrics.FAITHFULNESS, metrics=None, **extra_kwargs):
     """Construct an AI4RAGExperiment with all heavy deps mocked out."""
     kwargs = {}
     if evaluators is not None:
         kwargs["evaluators"] = evaluators
     if metrics is not None:
         kwargs["metrics"] = metrics
+    kwargs.update(extra_kwargs)
     return AI4RAGExperiment(
         documents=[],
         benchmark_data=_BENCHMARK_DF,
@@ -177,9 +191,177 @@ class TestGraphCollectionReuse:
 
         assert captured["knowledge_graph"] == {
             "model_id": "kg-extractor",
-            "model_params": {"temperature": 0.2, "max_completion_tokens": 1024},
-            "extraction_config": experiment.kg_extraction_config,
+            "model_params": {"temperature": 0.2, "max_completion_tokens": 2048},
+            "effective_extraction_config": {
+                "mode": "free",
+                "max_completion_tokens": 2048,
+                "response_format": "json_schema",
+                "max_skipped_chunks": 0,
+                "partial_failure_policy": "raise",
+                "max_retries": DEFAULT_KG_LLM_MAX_RETRIES,
+                "retry_base_seconds": DEFAULT_KG_LLM_RETRY_BASE_SECONDS,
+                "sdk_max_retries": DEFAULT_KG_LLM_SDK_MAX_RETRIES,
+                "rate_limit_breaker_threshold": DEFAULT_KG_RATE_LIMIT_BREAKER_THRESHOLD,
+                "max_concurrent": DEFAULT_KG_EXTRACTION_CONCURRENCY,
+                "fail_on_empty_kg": True,
+                "max_entities_per_chunk": 3,
+                "max_relationships_per_chunk": 4,
+            },
         }
+
+    def test_reuse_key_excludes_execution_only_kg_settings(self):
+        """Concurrency and retry knobs must not invalidate an identical graph."""
+        experiment = _build_experiment()
+        experiment.vector_store_config = MagicMock(provider="neo4j")
+        foundation_model = MagicMock()
+        foundation_model.model_id = "kg-extractor"
+        foundation_model.params.temperature = 0.2
+        foundation_model.params.max_completion_tokens = 512
+        embedding_model = MagicMock()
+        embedding_model.model_id = "embedding"
+        embedding_model.params = {"embedding_dimension": 384}
+        experiment.kg_extraction_config = {
+            "mode": "constrained",
+            "max_completion_tokens": 2048,
+            "max_concurrent": 8,
+            "max_retries": 9,
+            "retry_base_seconds": 2.0,
+            "sdk_max_retries": 1,
+            "rate_limit_breaker_threshold": 3,
+            "fail_on_empty_kg": False,
+            "partial_failure_policy": "raise",
+            "max_skipped_chunks": 5,
+        }
+
+        captured: dict = {}
+
+        def stop_before_indexing(indexing_params):
+            captured.update(indexing_params)
+            raise _StopBeforeIndexing
+
+        experiment._get_reusable_collection_name = stop_before_indexing
+        params = {
+            "template_id": "agentic_graph_rag",
+            AI4RAGParamNames.FOUNDATION_MODEL: foundation_model,
+            AI4RAGParamNames.EMBEDDING_MODEL: embedding_model,
+            AI4RAGParamNames.CHUNKING_METHOD: "recursive",
+            AI4RAGParamNames.CHUNK_SIZE: 1024,
+            AI4RAGParamNames.CHUNK_OVERLAP: 0,
+            AI4RAGParamNames.RETRIEVAL_METHOD: "simple",
+            AI4RAGParamNames.WINDOW_SIZE: 0,
+            AI4RAGParamNames.NUMBER_OF_CHUNKS: 3,
+            AI4RAGParamNames.SEARCH_MODE: "graph",
+            AI4RAGParamNames.RANKER_STRATEGY: "",
+            AI4RAGParamNames.RANKER_K: 0,
+            AI4RAGParamNames.RANKER_ALPHA: 1,
+        }
+
+        with pytest.raises(_StopBeforeIndexing):
+            experiment.run_single_evaluation(params)
+
+        assert content_kg_extraction_config(captured["knowledge_graph"]["effective_extraction_config"]) == {
+            "mode": "constrained",
+            "max_completion_tokens": 2048,
+            "response_format": "json_schema",
+            "node_labels": DEFAULT_KG_NODE_LABELS,
+            "relationship_types": DEFAULT_KG_RELATIONSHIP_TYPES,
+        }
+
+    def test_reuse_key_is_canonical_for_equivalent_kg_configs(self):
+        """``None`` and an explicit-defaults dict must resolve to the same key."""
+        captured_configs: list[dict] = []
+
+        def capture(kg_extraction_config):
+            experiment = _build_experiment()
+            experiment.vector_store_config = MagicMock(provider="neo4j")
+            experiment.kg_extraction_config = kg_extraction_config
+            foundation_model = MagicMock()
+            foundation_model.model_id = "kg-extractor"
+            foundation_model.params.temperature = 0.2
+            embedding_model = MagicMock()
+            embedding_model.model_id = "embedding"
+            embedding_model.params = {"embedding_dimension": 384}
+
+            def stop_before_indexing(indexing_params):
+                captured_configs.append(indexing_params["knowledge_graph"]["effective_extraction_config"])
+                raise _StopBeforeIndexing
+
+            experiment._get_reusable_collection_name = stop_before_indexing
+            params = {
+                "template_id": "agentic_graph_rag",
+                AI4RAGParamNames.FOUNDATION_MODEL: foundation_model,
+                AI4RAGParamNames.EMBEDDING_MODEL: embedding_model,
+                AI4RAGParamNames.CHUNKING_METHOD: "recursive",
+                AI4RAGParamNames.CHUNK_SIZE: 1024,
+                AI4RAGParamNames.CHUNK_OVERLAP: 0,
+                AI4RAGParamNames.RETRIEVAL_METHOD: "simple",
+                AI4RAGParamNames.WINDOW_SIZE: 0,
+                AI4RAGParamNames.NUMBER_OF_CHUNKS: 3,
+                AI4RAGParamNames.SEARCH_MODE: "graph",
+                AI4RAGParamNames.RANKER_STRATEGY: "",
+                AI4RAGParamNames.RANKER_K: 0,
+                AI4RAGParamNames.RANKER_ALPHA: 1,
+            }
+            with pytest.raises(_StopBeforeIndexing):
+                experiment.run_single_evaluation(params)
+
+        capture(None)
+        capture({"mode": "constrained"})
+        capture(
+            {
+                "mode": "constrained",
+                "max_completion_tokens": 2048,
+                "response_format": "json_schema",
+                "max_skipped_chunks": 0,
+                "partial_failure_policy": "raise",
+                "fail_on_empty_kg": True,
+                "node_labels": list(DEFAULT_KG_NODE_LABELS),
+                "relationship_types": list(DEFAULT_KG_RELATIONSHIP_TYPES),
+            }
+        )
+
+        assert captured_configs[0] == captured_configs[1] == captured_configs[2]
+
+    def test_vector_mode_key_omits_graph_extraction_settings(self):
+        """A chunk-only Neo4j collection must never satisfy a graph candidate's lookup."""
+        experiment = _build_experiment()
+        experiment.vector_store_config = MagicMock(provider="neo4j")
+        experiment.kg_extraction_config = {"mode": "constrained"}
+        foundation_model = MagicMock()
+        foundation_model.model_id = "kg-extractor"
+        foundation_model.params.temperature = 0.2
+        foundation_model.params.max_completion_tokens = 512
+        embedding_model = MagicMock()
+        embedding_model.model_id = "embedding"
+        embedding_model.params = {"embedding_dimension": 384}
+
+        captured: dict = {}
+
+        def stop_before_indexing(indexing_params):
+            captured.update(indexing_params)
+            raise _StopBeforeIndexing
+
+        experiment._get_reusable_collection_name = stop_before_indexing
+        params = {
+            "template_id": "sequential_rag",
+            AI4RAGParamNames.FOUNDATION_MODEL: foundation_model,
+            AI4RAGParamNames.EMBEDDING_MODEL: embedding_model,
+            AI4RAGParamNames.CHUNKING_METHOD: "recursive",
+            AI4RAGParamNames.CHUNK_SIZE: 1024,
+            AI4RAGParamNames.CHUNK_OVERLAP: 0,
+            AI4RAGParamNames.RETRIEVAL_METHOD: "simple",
+            AI4RAGParamNames.WINDOW_SIZE: 0,
+            AI4RAGParamNames.NUMBER_OF_CHUNKS: 3,
+            AI4RAGParamNames.SEARCH_MODE: "vector",
+            AI4RAGParamNames.RANKER_STRATEGY: "",
+            AI4RAGParamNames.RANKER_K: 0,
+            AI4RAGParamNames.RANKER_ALPHA: 1,
+        }
+
+        with pytest.raises(_StopBeforeIndexing):
+            experiment.run_single_evaluation(params)
+
+        assert "knowledge_graph" not in captured
 
     def test_pattern_omits_graph_extraction_settings_for_non_neo4j_store(self):
         experiment = _build_experiment()
@@ -194,7 +376,7 @@ class TestGraphCollectionReuse:
                     "include_metadata": False,
                 },
                 "embedding": {"model_id": "embedding", "embedding_params": {"embedding_dimension": 384}},
-                "knowledge_graph": {"extraction_config": {"mode": "constrained"}},
+                "knowledge_graph": {"effective_extraction_config": {"mode": "constrained"}},
             },
             rag_params={
                 "template_id": "sequential_rag",
@@ -318,7 +500,7 @@ class TestGraphCollectionReuse:
                 "knowledge_graph": {
                     "model_id": "kg-extractor",
                     "model_params": {"temperature": 0.2, "max_completion_tokens": 512},
-                    "extraction_config": graph_extraction,
+                    "effective_extraction_config": graph_extraction,
                 },
             },
             rag_params={
@@ -348,6 +530,105 @@ class TestGraphCollectionReuse:
         assert payload["settings"]["retrieval"]["entity_pivot_limit"] == 3
         assert payload["settings"]["retrieval"]["entity_relationship_hops"] == 2
         assert payload["settings"]["retrieval"]["relationship_neighbor_limit"] == 5
+
+
+class TestIndexRegistrationBeforeGeneration:
+    @staticmethod
+    def _params() -> dict:
+        foundation_model = MagicMock()
+        foundation_model.model_id = "model"
+        foundation_model.params.temperature = 0.2
+        foundation_model.params.max_completion_tokens = 512
+        embedding_model = MagicMock()
+        embedding_model.model_id = "embedding"
+        embedding_model.params = {"embedding_dimension": 384}
+        return {
+            "template_id": "agentic_graph_rag",
+            AI4RAGParamNames.FOUNDATION_MODEL: foundation_model,
+            AI4RAGParamNames.EMBEDDING_MODEL: embedding_model,
+            AI4RAGParamNames.CHUNKING_METHOD: "recursive",
+            AI4RAGParamNames.CHUNK_SIZE: 1024,
+            AI4RAGParamNames.CHUNK_OVERLAP: 64,
+            AI4RAGParamNames.RETRIEVAL_METHOD: "simple",
+            AI4RAGParamNames.WINDOW_SIZE: 0,
+            AI4RAGParamNames.NUMBER_OF_CHUNKS: 3,
+            AI4RAGParamNames.SEARCH_MODE: "vector",
+            AI4RAGParamNames.RANKER_STRATEGY: "",
+            AI4RAGParamNames.RANKER_K: 0,
+            AI4RAGParamNames.RANKER_ALPHA: 1,
+        }
+
+    def test_failed_generation_keeps_built_index_reusable(self, mocker):
+        """A failure after indexing must not force the next candidate to rebuild."""
+        experiment = _build_experiment()
+        store = MagicMock()
+        store.collection_name = "ai4rag_built"
+        store.__enter__.return_value = store
+        mocker.patch("ai4rag.core.experiment.experiment.get_vector_store", return_value=store)
+        chunker = mocker.patch("ai4rag.core.experiment.experiment.LangChainChunker").return_value
+        chunker.split_documents.return_value = []
+        mocker.patch("ai4rag.core.experiment.experiment.Retriever")
+        template_spec = mocker.patch("ai4rag.core.experiment.experiment.get_template_spec").return_value
+        template_spec.template_class.return_value = MagicMock()
+        mocker.patch(
+            "ai4rag.core.experiment.experiment.query_rag",
+            side_effect=RuntimeError("generation failed"),
+        )
+
+        params = self._params()
+        with pytest.raises(RuntimeError, match="generation failed"):
+            experiment.run_single_evaluation(params)
+
+        store.add_documents.assert_called_once()
+        assert experiment.results.collection_names == ["ai4rag_built"]
+
+        store.add_documents.reset_mock()
+        with pytest.raises(RuntimeError, match="generation failed"):
+            experiment.run_single_evaluation(params)
+
+        store.add_documents.assert_not_called()
+        reused = [
+            call.kwargs["message"]
+            for call in experiment.event_handler.on_status_change.call_args_list
+            if "Using index" in call.kwargs.get("message", "")
+        ]
+        assert reused == ["Using index ai4rag_built."]
+
+    def test_degraded_kg_indexing_is_not_reused(self, mocker):
+        """A degraded KG extraction persists nothing, so the next pattern rebuilds."""
+        experiment = _build_experiment()
+        store = MagicMock()
+        store.collection_name = "ai4rag_partial"
+        store.__enter__.return_value = store
+        mocker.patch("ai4rag.core.experiment.experiment.get_vector_store", return_value=store)
+        mocker.patch.object(
+            experiment,
+            "_ensure_index",
+            side_effect=IndexingError(_KGExtractionDegradedError("kg degraded"), "ai4rag_partial", "embedding"),
+        )
+
+        with pytest.raises(IndexingError):
+            experiment.run_single_evaluation(self._params())
+
+        assert experiment.results.collection_names == []
+
+    def test_failed_indexing_before_chunks_persisted_is_not_reused(self, mocker):
+        """A non-KG indexing failure must not advertise a possibly empty collection."""
+        experiment = _build_experiment()
+        store = MagicMock()
+        store.collection_name = "ai4rag_empty"
+        store.__enter__.return_value = store
+        mocker.patch("ai4rag.core.experiment.experiment.get_vector_store", return_value=store)
+        mocker.patch.object(
+            experiment,
+            "_ensure_index",
+            side_effect=IndexingError(RuntimeError("embedding failed"), "ai4rag_empty", "embedding"),
+        )
+
+        with pytest.raises(IndexingError):
+            experiment.run_single_evaluation(self._params())
+
+        assert experiment.results.collection_names == []
 
 
 class TestEvaluatorsSetter:

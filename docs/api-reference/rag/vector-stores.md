@@ -77,8 +77,8 @@ never embedded in generated artefacts.
 
 ## Neo4j
 
-Graph-only backend: indexing extracts entities and relationships via
-`SimpleKGPipeline`, and `search()` only accepts `search_mode="graph"`. See
+Graph-only backend: indexing extracts entities and relationships with a
+per-chunk KG extractor, and `search()` only accepts `search_mode="graph"`. See
 [Neo4j Indexing and Graph Search](../../architecture/neo4j-indexing-and-search.md)
 for the full indexing/retrieval flow.
 
@@ -86,7 +86,19 @@ for the full indexing/retrieval flow.
 integer, defaulting to `1024`, in both constrained and free extraction modes. This
 limit overrides the completion-token limit for extraction calls without changing
 the model's answer-generation parameters. The same config can be passed to
-`AI4RAGExperiment`. Entity extraction processes up to two chunks concurrently by default.
+`AI4RAGExperiment`. `kg_extraction_config.response_format` accepts
+`json_schema` (default, strict and fully required) or `json_object` for
+structured-output-capable and legacy endpoints respectively. Entity extraction
+sends one chunk per request and processes `kg_extraction_config.max_concurrent`
+requests concurrently (default `4`); pass `kg_max_concurrent` to
+`Neo4jGraphStore.add_documents()` to override it for a single call. The endpoint
+must accept OpenAI-compatible `json_schema`
+structured output; vLLM supports it by default through xgrammar guided
+decoding, with no additional serving flags. In constrained mode,
+`kg_extraction_config.node_labels` and `kg_extraction_config.relationship_types`
+override the default seven-label/six-type taxonomy; both are reflected in the
+prompt and, for `json_schema`, in the response-format `enum` constraints. They
+only apply to constrained mode and are part of the collection-reuse key.
 
 ::: ai4rag.rag.vector_store.neo4j
     options:
