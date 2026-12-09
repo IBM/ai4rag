@@ -46,8 +46,6 @@ from ai4rag.rag.vector_store.neo4j_schema import (
 from ai4rag.rag.vector_store.utils import validate_search_params
 
 __all__ = [
-    # Re-exported so ``ai4rag.rag.vector_store.neo4j_utils`` stays the import
-    # site for the graph schema, taxonomy, and extraction response formats.
     "DEFAULT_KG_NODE_LABELS",
     "DEFAULT_KG_RELATIONSHIP_TYPES",
     "KG_EXTRACTION_JSON_OBJECT_RESPONSE_FORMAT",
@@ -79,7 +77,6 @@ __all__ = [
 ]
 
 
-# One statement per flush; rows are already deduplicated before batching.
 _KG_WRITE_BATCH_SIZE = 1000
 
 
@@ -87,28 +84,15 @@ class KGExtractionAbortedError(RuntimeError):
     """A KG extraction call stopped retrying because the caller aborted the run."""
 
 
-# Cap KG extraction output high enough that a dense chunk's constrained graph
-# JSON is not truncated to an unparseable payload, while still bounding the
-# response so a single request does not run away.
+# Bound extraction output without truncating dense constrained graphs.
 DEFAULT_KG_EXTRACTION_MAX_COMPLETION_TOKENS = 2048
-# SDK retries cover short-lived blips; these application-level retries absorb
-# gateway rate-limit windows and transient 5xx responses between them.
 DEFAULT_KG_LLM_MAX_RETRIES = 4
 DEFAULT_KG_LLM_RETRY_BASE_SECONDS = 1.0
-# KG extraction owns the retry policy end to end. Leaving the OpenAI SDK's own
-# retries enabled would multiply both layers (5 requests x 3 attempts) and hide
-# those attempts from the metrics and the rate-limit breaker.
+# Disable SDK retries so the adapter owns and counts every attempt.
 DEFAULT_KG_LLM_SDK_MAX_RETRIES = 0
-# Abort instead of issuing hundreds of futile requests once the endpoint clearly
-# rejects everything, e.g. when the model subscription token quota is exhausted.
 DEFAULT_KG_RATE_LIMIT_BREAKER_THRESHOLD = 12
-# Cap in-flight extraction requests well below typical MaaS rate limits while
-# still using endpoint capacity for large runs.
 DEFAULT_KG_EXTRACTION_CONCURRENCY = 4
 KG_LLM_RETRY_MAX_BACKOFF_SECONDS = 60.0
-# Added to the prompt when re-requesting a chunk whose previous response was cut
-# off at the completion limit, so the model shrinks the payload instead of
-# reproducing the same over-long output.
 _KG_TRUNCATION_RETRY_HINT = (
     "\n\nThe previous response was cut off at the completion-token limit. "
     "Return a shorter, complete JSON response: include fewer entities and relationships "
@@ -116,11 +100,7 @@ _KG_TRUNCATION_RETRY_HINT = (
 )
 _RETRYABLE_HTTP_STATUS_CODES = frozenset({408, 409, 425, 429})
 
-# KG extraction settings that only tune how extraction runs (throughput, retry
-# behaviour, and failure handling) and never change the graph a successful run
-# produces. They are excluded from the experiment's collection-reuse key so
-# tuning them never forces a re-index, and so a concurrency/retry/failure-policy
-# change can reuse an identical collection.
+# Execution-only settings excluded from collection-reuse keys.
 KG_EXTRACTION_EXECUTION_KEYS = frozenset(
     {
         "max_concurrent",
@@ -415,7 +395,6 @@ class _LLMAdapter(_NeoLLMInterface):  # type: ignore[misc]  # pylint: disable=to
         self._retries = 0
         self._failed_calls = 0
         self._metrics_lock = Lock()
-        # Set when the breaker trips so worker-thread retries stop between attempts.
         self._abort_event = abort_event
 
     def invoke(
@@ -449,9 +428,6 @@ class _LLMAdapter(_NeoLLMInterface):  # type: ignore[misc]  # pylint: disable=to
             model_kwargs["response_format"] = effective_response_format
         started_at = perf_counter()
         response = self._chat_with_retries(input, model_kwargs)
-        # Guided decoding can still hit the completion limit on a dense chunk and
-        # return truncated JSON. A single re-request is cheap and often completes
-        # the payload, so retry once before letting the caller's error policy run.
         if _kg_response_stop_reason(response) == "length":
             with self._metrics_lock:
                 self._retries += 1
@@ -549,17 +525,12 @@ class _LLMAdapter(_NeoLLMInterface):  # type: ignore[misc]  # pylint: disable=to
         self, input: str, max_completion_tokens: int  # pylint: disable=redefined-builtin
     ) -> LLMResponse:
         """Invoke the model with a request-specific completion-token limit."""
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, self._invoke_with_completion_limit, input, max_completion_tokens)
-
-    def _invoke_with_completion_limit(
-        self, input: str, max_completion_tokens: int  # pylint: disable=redefined-builtin
-    ) -> LLMResponse:
-        """Invoke with a request-specific output limit while retaining adapter metrics."""
-        return self._invoke([{"role": "user", "content": input}], max_completion_tokens=max_completion_tokens)
+        return await self.ainvoke(
+            [{"role": "user", "content": input}],
+            max_completion_tokens=max_completion_tokens,
+        )
 
 
-# Keep malformed payloads untouched so the caller can apply its error policy.
 def _normalise_kg_response(content: str) -> str:
     """Recover a fenced or prefixed ``{"chunks": [...]}`` extraction response.
 
@@ -577,8 +548,6 @@ def _normalise_kg_response(content: str) -> str:
     try:
         parsed = json.loads(stripped)
     except json.JSONDecodeError:
-        # Some MaaS deployments add a short preamble despite JSON-object mode.
-        # Recover only an already-valid, balanced object; never synthesize data.
         decoder = json.JSONDecoder()
         parsed = None
         for offset, character in enumerate(stripped):
@@ -647,8 +616,6 @@ class _CanonicalKGWriter:
                 node_rows.append(
                     {
                         "key": key_by_id[node.id],
-                        # A model may emit ``__Entity__`` itself; deduplicate so the
-                        # merge does not receive the label twice.
                         "labels": list(dict.fromkeys((node.label, _SCHEMA.ENTITY_LABEL))),
                         "properties": node.properties,
                         "chunk_id": chunk_id,
@@ -662,11 +629,8 @@ class _CanonicalKGWriter:
                     "properties": relationship.properties,
                 }
                 for relationship in graph.relationships
-                if relationship.start_node_id in key_by_id and relationship.end_node_id in key_by_id
-                # From-scratch ai4rag relation types carry schema semantics
-                # (FROM_CHUNK provenance, CONTAINS ownership). A free-mode model
-                # that reuses one of those names would corrupt traversal, so
-                # drop the edge instead of writing it.
+                if relationship.start_node_id in key_by_id
+                and relationship.end_node_id in key_by_id
                 and relationship.type not in _RESERVED_KG_RELATIONSHIP_TYPES
             )
 
@@ -734,10 +698,7 @@ class _CanonicalKGWriter:
 
     @staticmethod
     def _write_entity_batch_tx(tx: neo4j.Transaction, rows: list[dict[str, Any]], collection_name: str) -> None:
-        # Entities and their FROM_CHUNK provenance links share one transaction:
-        # the links need no other input than the freshly merged node.
-        #
-        # Merge by canonical key only; label casing must not split one entity.
+        # Merge by canonical key before applying model-provided labels.
         tx.run(
             "UNWIND $rows AS row "
             f"CALL apoc.merge.node(['{_SCHEMA.ENTITY_LABEL}'], {{{_SCHEMA.ENTITY_KEY}: row.key}}, {{}}) YIELD node "

@@ -7,6 +7,7 @@ from typing import Any, Generator
 
 from ai4rag import logger
 from ai4rag.evaluator.base_evaluator import EvaluationData, EvaluationMetricsResult
+from ai4rag.rag.vector_store.neo4j_utils import content_kg_extraction_config
 
 
 def _reuse_signature(indexing_params: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -16,10 +17,16 @@ def _reuse_signature(indexing_params: dict[str, Any] | None) -> dict[str, Any] |
     knowledge_graph = indexing_params.get("knowledge_graph")
     if not isinstance(knowledge_graph, dict):
         return indexing_params
+    normalized_knowledge_graph = {key: value for key, value in knowledge_graph.items() if key != "extraction_config"}
+    effective_config = knowledge_graph.get(
+        "effective_extraction_config",
+        knowledge_graph.get("extraction_config"),
+    )
     return {
         **indexing_params,
         "knowledge_graph": {
-            key: value for key, value in knowledge_graph.items() if key != "effective_extraction_config"
+            **normalized_knowledge_graph,
+            "effective_extraction_config": content_kg_extraction_config(effective_config),
         },
     }
 

@@ -924,6 +924,19 @@ class TestAddDocuments:
         assert "Starting entity extraction for 2 chunks (max_concurrent=4, collection=ai4rag_col)." in caplog.messages
         assert "Finished entity extraction for 2 chunks (collection=ai4rag_col)." in caplog.messages
 
+    def test_kg_pipeline_propagates_unrelated_runtime_errors(self, mock_driver_cls, mock_embedding, neo4j_config):
+        """A provider failure must not be rewritten as an event-loop usage error."""
+        store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
+
+        async def run_pipeline(_self, _prompt, _completion_limit):
+            raise RuntimeError("provider unavailable")
+
+        with (
+            patch.object(_LLMAdapter, "ainvoke_with_completion_limit", run_pipeline),
+            pytest.raises(RuntimeError, match="^provider unavailable$"),
+        ):
+            store._run_kg_pipeline(self._make_chunks(1), MagicMock(), perform_entity_resolution=False)
+
     def test_kg_pipeline_sends_one_chunk_per_request(self, mock_driver_cls, mock_embedding, neo4j_config):
         """Each chunk is extracted in its own request, whatever the collection size."""
         store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
@@ -1013,7 +1026,12 @@ class TestAddDocuments:
         self, mock_driver_cls, mock_embedding, neo4j_config, content
     ):
         """Malformed entries must not be mistaken for a valid empty extraction."""
-        store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
+        store = Neo4jGraphStore(
+            mock_embedding,
+            neo4j_config,
+            collection_name="ai4rag_col",
+            kg_extraction_config={"partial_failure_policy": "degrade", "max_skipped_chunks": 1},
+        )
 
         async def run_pipeline(_, _prompt, _completion_limit):
             return SimpleNamespace(content=content)
@@ -1187,7 +1205,12 @@ class TestAddDocuments:
         self, mock_driver_cls, mock_embedding, neo4j_config, caplog
     ):
         """A completely empty extraction fails instead of leaving a silently empty graph."""
-        store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
+        store = Neo4jGraphStore(
+            mock_embedding,
+            neo4j_config,
+            collection_name="ai4rag_col",
+            kg_extraction_config={"partial_failure_policy": "degrade", "max_skipped_chunks": 1},
+        )
 
         class GatewayError(Exception):
             status_code = 502
@@ -1562,7 +1585,11 @@ class TestKGExtractionResilience:
             mock_embedding,
             neo4j_config,
             collection_name="ai4rag_col",
-            kg_extraction_config={"rate_limit_breaker_threshold": 2, "max_skipped_chunks": 1},
+            kg_extraction_config={
+                "rate_limit_breaker_threshold": 2,
+                "max_skipped_chunks": 1,
+                "partial_failure_policy": "degrade",
+            },
         )
         attempts = 0
 
@@ -1795,13 +1822,11 @@ class TestBuildKnowledgeGraphFromDocuments:
                 model=MagicMock(),
                 chunk_size=500,
                 chunk_overlap=20,
-                on_error="RAISE",
                 perform_entity_resolution=False,
             )
 
         assert "kg_chunk_size" not in add_documents.call_args.kwargs
         assert "kg_chunk_overlap" not in add_documents.call_args.kwargs
-        assert add_documents.call_args.kwargs["on_error"] == "RAISE"
         assert add_documents.call_args.kwargs["perform_entity_resolution"] is False
 
     def test_repeated_document_produces_the_same_chunk_ids(self, mock_driver_cls, mock_embedding, neo4j_config):

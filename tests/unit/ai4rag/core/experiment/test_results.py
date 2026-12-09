@@ -405,14 +405,31 @@ class TestExperimentResultsCollectionExists:
         stored = {
             "chunking": {"chunking_method": "recursive", "chunk_size": 1024, "chunk_overlap": 64},
             "knowledge_graph": {
-                "extraction_config": {"mode": "constrained"},
                 "effective_extraction_config": {"mode": "constrained", "max_concurrent": 4},
             },
         }
         query = {
             "chunking": {"chunking_method": "recursive", "chunk_size": 1024, "chunk_overlap": 64},
             "knowledge_graph": {
-                "extraction_config": {"mode": "constrained"},
+                "effective_extraction_config": {"mode": "constrained", "max_concurrent": 8},
+            },
+        }
+
+        results.register_collection(indexing_params=stored, collection_name="ai4rag_graph")
+
+        assert results.get_existing_collection(query) == "ai4rag_graph"
+
+    def test_reuse_lookup_accepts_legacy_extraction_config_records(self):
+        """Old extraction-only records remain reusable by new effective-config records."""
+        results = ExperimentResults()
+        chunking = {"chunking_method": "recursive", "chunk_size": 1024, "chunk_overlap": 64}
+        stored = {
+            "chunking": chunking,
+            "knowledge_graph": {"extraction_config": {"mode": "constrained"}},
+        }
+        query = {
+            "chunking": chunking,
+            "knowledge_graph": {
                 "effective_extraction_config": {"mode": "constrained", "max_concurrent": 8},
             },
         }

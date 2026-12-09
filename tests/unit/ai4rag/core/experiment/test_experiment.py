@@ -36,6 +36,7 @@ from ai4rag.rag.vector_store.neo4j_utils import (
     DEFAULT_KG_LLM_RETRY_BASE_SECONDS,
     DEFAULT_KG_LLM_SDK_MAX_RETRIES,
     DEFAULT_KG_RATE_LIMIT_BREAKER_THRESHOLD,
+    content_kg_extraction_config,
 )
 from ai4rag.search_space.src.parameter import Parameter
 from ai4rag.search_space.src.search_space import AI4RAGSearchSpace
@@ -191,13 +192,6 @@ class TestGraphCollectionReuse:
         assert captured["knowledge_graph"] == {
             "model_id": "kg-extractor",
             "model_params": {"temperature": 0.2, "max_completion_tokens": 2048},
-            "extraction_config": {
-                "mode": "free",
-                "max_completion_tokens": 2048,
-                "response_format": "json_schema",
-                "max_entities_per_chunk": 3,
-                "max_relationships_per_chunk": 4,
-            },
             "effective_extraction_config": {
                 "mode": "free",
                 "max_completion_tokens": 2048,
@@ -265,7 +259,7 @@ class TestGraphCollectionReuse:
         with pytest.raises(_StopBeforeIndexing):
             experiment.run_single_evaluation(params)
 
-        assert captured["knowledge_graph"]["extraction_config"] == {
+        assert content_kg_extraction_config(captured["knowledge_graph"]["effective_extraction_config"]) == {
             "mode": "constrained",
             "max_completion_tokens": 2048,
             "response_format": "json_schema",
@@ -289,7 +283,7 @@ class TestGraphCollectionReuse:
             embedding_model.params = {"embedding_dimension": 384}
 
             def stop_before_indexing(indexing_params):
-                captured_configs.append(indexing_params["knowledge_graph"]["extraction_config"])
+                captured_configs.append(indexing_params["knowledge_graph"]["effective_extraction_config"])
                 raise _StopBeforeIndexing
 
             experiment._get_reusable_collection_name = stop_before_indexing
@@ -382,7 +376,7 @@ class TestGraphCollectionReuse:
                     "include_metadata": False,
                 },
                 "embedding": {"model_id": "embedding", "embedding_params": {"embedding_dimension": 384}},
-                "knowledge_graph": {"extraction_config": {"mode": "constrained"}},
+                "knowledge_graph": {"effective_extraction_config": {"mode": "constrained"}},
             },
             rag_params={
                 "template_id": "sequential_rag",
@@ -506,7 +500,6 @@ class TestGraphCollectionReuse:
                 "knowledge_graph": {
                     "model_id": "kg-extractor",
                     "model_params": {"temperature": 0.2, "max_completion_tokens": 512},
-                    "extraction_config": graph_extraction,
                     "effective_extraction_config": graph_extraction,
                 },
             },

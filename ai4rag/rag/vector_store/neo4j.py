@@ -19,9 +19,9 @@ import neo4j
 from docling_core.types.doc import DoclingDocument
 from neo4j_graphrag.components.text_splitters.fixed_size_splitter import FixedSizeSplitter
 from neo4j_graphrag.components.types import Neo4jGraph
-from neo4j_graphrag.neo4j_queries import get_search_query
+from neo4j_graphrag.neo4j_queries import NODE_VECTOR_INDEX_QUERY
 from neo4j_graphrag.retrievers import VectorRetriever
-from neo4j_graphrag.types import RetrieverResultItem, SearchType
+from neo4j_graphrag.types import RetrieverResultItem
 
 from ai4rag import logger
 from ai4rag.rag.chunking.chunk import AI4RAGChunk
@@ -308,9 +308,7 @@ class Neo4jGraphStore(BaseVectorStore):
             with self._driver.session(database=self._config.database) as session:
                 session.run(
                     f"CREATE VECTOR INDEX `{index_name}` IF NOT EXISTS "
-                    # Neo4j vector indexes support one node label. The collection
-                    # label scopes this index; nodes retain their :Chunk label for
-                    # graph traversal queries.
+                    # A collection label scopes the single-label vector index.
                     f"FOR (n:`{self._collection_name}`) ON (n.{_SCHEMA.EMBEDDING}) "
                     f"OPTIONS {{indexConfig: {{`vector.dimensions`: $dim, `vector.similarity_function`: 'cosine'}}}}",
                     dim=self._embedding_dimension,
@@ -329,8 +327,6 @@ class Neo4jGraphStore(BaseVectorStore):
                 perf_counter() - started_at,
             )
 
-    # Pylint counts loop and comprehension targets below as locals. They are
-    # intentionally kept together to make the write batching transaction-safe.
     # pylint: disable-next=too-many-locals
     def add_documents(self, documents: list[AI4RAGChunk], **kwargs) -> None:
         """Embed, deduplicate, and upsert chunks into Neo4j.
@@ -392,18 +388,11 @@ class Neo4jGraphStore(BaseVectorStore):
         model = kwargs.get("model", self._foundation_model)
         graphs: list[tuple[str, Neo4jGraph]] | None = None
         if model is not None:
-            # Extract the knowledge graph before persisting anything.  The old
-            # flow wrote canonical chunks first, so a degraded extraction left a
-            # half-built collection that still looked reusable and could never
-            # be rebuilt (its chunks were already there, so the KG step was
-            # skipped on every retry).  Extracting first means a failed run
-            # writes nothing and the next pattern rebuilds the collection from
-            # scratch instead of reusing a partial graph.
+            # Extract first so a failed run leaves no partial collection.
             graphs = self._run_kg_pipeline(
                 chunks=[chunk for chunk, _ in unique_pairs],
                 model=model,
                 max_concurrent=self._get_kg_max_concurrent(kwargs),
-                on_error=kwargs.get("on_error", "IGNORE"),
                 perform_entity_resolution=kwargs.get("perform_entity_resolution", True),
             )
 
@@ -428,9 +417,7 @@ class Neo4jGraphStore(BaseVectorStore):
             perf_counter() - started_at,
             self._collection_name,
         )
-        # Building HNSW from the completed chunk set is substantially faster
-        # than maintaining it incrementally while each chunk is written.  Do
-        # not wait here: search waits for ONLINE before issuing a vector query.
+        # Build the index from the completed chunk set; search waits for ONLINE.
         self._ensure_kg_schema()
 
         if graphs:
@@ -451,16 +438,12 @@ class Neo4jGraphStore(BaseVectorStore):
             raise ValueError("kg_max_concurrent must be a positive integer.")
         return value
 
-    # The adapters, writer, and pipeline are deliberately retained for phase
-    # metrics after asynchronous extraction completes. The nested chunk processor
-    # tracks request, retry, and degradation state.
     # pylint: disable-next=too-many-locals,too-many-statements
     def _run_kg_pipeline(
         self,
         chunks: list[AI4RAGChunk],
         model: Any,
         max_concurrent: int = DEFAULT_KG_EXTRACTION_CONCURRENCY,
-        on_error: str = "IGNORE",
         perform_entity_resolution: bool = True,
     ) -> list[tuple[str, Neo4jGraph]]:
         """Extract one canonical chunk per request and return the graphs to persist.
@@ -558,8 +541,6 @@ class Neo4jGraphStore(BaseVectorStore):
                     await _record_success()
                     graph = self._parse_kg_extraction_response(response.content)
                     if graph is None:
-                        # Empty ``chunks`` means no entities (valid); invalid
-                        # entries raise and are counted as skipped.
                         logger.info(
                             "KG extraction found no entities for the requested chunk (collection=%s, chunk_id=%s).",
                             self._collection_name,
@@ -572,7 +553,7 @@ class Neo4jGraphStore(BaseVectorStore):
                         extracted_graphs.append((chunk.chunk_id, graph))
                     return
                 except _KGResponseFormatError as exc:
-                    if on_error == "RAISE":
+                    if self._kg_extraction_config["partial_failure_policy"] == "raise":
                         raise
                     logger.error(
                         "Skipping KG extraction for collection=%s, chunk_id=%s after an invalid LLM response: %s",
@@ -587,7 +568,7 @@ class Neo4jGraphStore(BaseVectorStore):
                 except Exception as exc:  # pylint: disable=broad-except
                     if is_rate_limit_llm_error(exc):
                         await _record_rate_limit()
-                    if on_error == "RAISE":
+                    elif self._kg_extraction_config["partial_failure_policy"] == "raise":
                         raise
                     logger.error(
                         "Skipping KG extraction for collection=%s, chunk_id=%s after SDK retry failure: %s",
@@ -602,8 +583,6 @@ class Neo4jGraphStore(BaseVectorStore):
             try:
                 await asyncio.gather(*tasks)
             finally:
-                # The breaker fails the first poisoned request; stop the rest instead of
-                # letting them keep hammering an endpoint that already rejected us.
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
@@ -621,8 +600,6 @@ class Neo4jGraphStore(BaseVectorStore):
                     raise _KGExtractionDegradedError(message)
                 logger.error(message)
             elif empty_response_chunks == len(chunks):
-                # Every chunk answered validly without entities, which is a
-                # legitimate extraction result rather than a degraded run.
                 logger.info(
                     "KG extraction found no entities in any of the %d chunks (collection=%s).",
                     len(chunks),
@@ -652,15 +629,17 @@ class Neo4jGraphStore(BaseVectorStore):
             return extracted_graphs
 
         try:
-            with _suppress_neo4j_graphrag_info_logs():
-                graphs = asyncio.run(_run_all())
-        except _KGExtractionDegradedError:
-            raise
-        except RuntimeError as exc:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
             raise RuntimeError(
                 "_run_kg_pipeline cannot be called from within a running event loop. "
                 "Install 'nest_asyncio' and call nest_asyncio.apply() beforehand."
-            ) from exc
+            )
+
+        with _suppress_neo4j_graphrag_info_logs():
+            graphs = asyncio.run(_run_all())
 
         if not perform_entity_resolution:
             logger.info(
@@ -709,10 +688,7 @@ class Neo4jGraphStore(BaseVectorStore):
             max_entities = self._kg_extraction_config["max_entities_per_chunk"]
             max_relationships = self._kg_extraction_config["max_relationships_per_chunk"]
         payload = [{"chunk_id": _kg_prompt_chunk_id(index), "text": chunk.text} for index, chunk in enumerate(chunks)]
-        # Examples must only use names from the configured taxonomy, or the model
-        # may copy a label the endpoint would then reject. Free mode has no
-        # taxonomy, so any label is allowed; otherwise prefer two distinct
-        # configured labels and repeat a lone one (never invent an off-list one).
+        # Keep examples inside the configured taxonomy.
         if node_labels:
             ordered_labels = [label for label in ("Person", "Product") if label in node_labels]
             ordered_labels += [label for label in node_labels if label not in ordered_labels]
@@ -951,18 +927,16 @@ class Neo4jGraphStore(BaseVectorStore):
                 },
             )
 
-        search_query, search_params = get_search_query(
-            search_type=SearchType.VECTOR,
-            retrieval_query=_build_graph_retrieval_query(
+        search_query = (
+            NODE_VECTOR_INDEX_QUERY
+            + " "
+            + _build_graph_retrieval_query(
                 include_entity_neighbors,
                 entity_neighbor_limit,
                 entity_pivot_limit,
                 entity_relationship_hops,
                 relationship_neighbor_limit,
-            ),
-            node_label=None,
-            embedding_node_property="embedding",
-            embedding_dimension=None,
+            )
         )
         parameters = {
             "query_vector": query_vector,
@@ -971,7 +945,6 @@ class Neo4jGraphStore(BaseVectorStore):
             "vector_index_name": _collection_vector_index_name(self._collection_name),
             "col": self._collection_name,
         }
-        parameters.update(search_params)
         try:
             records = self._execute_graph_query(search_query, parameters)
         except Exception as exc:
@@ -1088,7 +1061,6 @@ class Neo4jGraphStore(BaseVectorStore):
         model: BaseFoundationModel,
         chunk_size: int = 2000,
         chunk_overlap: int = 200,
-        on_error: str = "IGNORE",
         perform_entity_resolution: bool = True,
     ) -> None:
         """Chunk Docling documents and build one collection graph.
@@ -1108,9 +1080,6 @@ class Neo4jGraphStore(BaseVectorStore):
             Target chunk size in characters (passed to ``FixedSizeSplitter``).
         chunk_overlap : int, default=200
             Overlap in characters between consecutive chunks.
-        on_error : str, default="IGNORE"
-            Error handling strategy for a chunk whose KG response cannot be
-            parsed (``"IGNORE"`` skips it, ``"RAISE"`` fails the run).
         perform_entity_resolution : bool, default=True
             Deprecated: entity identity is resolved during ingestion, so
             passing ``False`` only logs that the option is redundant.
@@ -1151,7 +1120,6 @@ class Neo4jGraphStore(BaseVectorStore):
         self.add_documents(
             chunks,
             model=model,
-            on_error=on_error,
             perform_entity_resolution=perform_entity_resolution,
         )
 
@@ -1163,9 +1131,7 @@ class Neo4jGraphStore(BaseVectorStore):
 
     def clean_collection(self) -> None:
         """Delete all nodes, KG entities, and the vector index for this collection."""
-        # Drop the vector index and invalidate the online cache under the schema
-        # lock so a concurrent search cannot recreate the index between the drop
-        # and the reset, leaving the cache stale for a now-dropped index.
+        # Drop the index and reset the online cache under the same lock.
         with self._vector_index_lock:
             with self._driver.session(database=self._config.database) as session:
                 session.run(f"DROP INDEX `{_collection_vector_index_name(self._collection_name)}` IF EXISTS")

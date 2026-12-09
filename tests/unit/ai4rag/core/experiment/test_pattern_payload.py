@@ -103,7 +103,6 @@ def test_build_pattern_payload_publishes_the_effective_graph_extraction_config()
             "knowledge_graph": {
                 "model_id": "kg-extractor",
                 "model_params": {"temperature": 0.2, "max_completion_tokens": 2048},
-                "extraction_config": {"mode": "constrained", "max_completion_tokens": 2048},
                 "effective_extraction_config": effective_config,
             },
         },
