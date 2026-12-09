@@ -36,14 +36,10 @@ class Neo4jGraphSchema:
 _SCHEMA = Neo4jGraphSchema
 
 
-# Keep extraction responses within the completion budget.
 KG_MAX_ENTITIES_PER_CHUNK = 5
 KG_MAX_RELATIONSHIPS_PER_CHUNK = 5
-# Keep optional descriptions short.
 KG_MAX_DESCRIPTION_WORDS = 8
-# Bound model-invented entity names.
 KG_MAX_NAME_CHARS = 128
-# Bound model-invented local node ids.
 KG_MAX_ID_CHARS = 64
 
 
@@ -119,7 +115,6 @@ def describe_kg_taxonomy(node_labels: Sequence[str], relationship_types: Sequenc
     return f'Node labels: {labels}. Relationship types, read as "A TYPE B": {relationships}.'
 
 
-# MaaS does not invoke tools, so the extraction contract uses JSON Schema.
 def _validate_kg_taxonomy(values: Any, *, kind: str, reserved: frozenset[str]) -> tuple[str, ...]:
     """Validate a constrained-mode node-label or relationship-type list.
 
@@ -235,6 +230,7 @@ def _kg_array_limit(config: Mapping[str, Any], key: str, default: int) -> int:
     return value
 
 
+# MaaS does not invoke tools, so the extraction contract uses JSON Schema.
 def kg_extraction_json_schema_response_format(config: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Return the strict structured-output contract for an extraction *config*.
 

@@ -417,7 +417,7 @@ class Neo4jGraphStore(BaseVectorStore):
             perf_counter() - started_at,
             self._collection_name,
         )
-        # Build the index from the completed chunk set; search waits for ONLINE.
+        # Search waits for the index to come ONLINE.
         self._ensure_kg_schema()
 
         if graphs:
