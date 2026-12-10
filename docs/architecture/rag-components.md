@@ -263,18 +263,12 @@ class OpenAIModelParameters:
     temperature: float = 0.1            # Sampling temperature (0.0-1.0)
 ```
 
-**Chat Implementation:**
+**Chat Implementation**
 
-```python
-def chat(self, messages: list[MessageTyped], **kwargs) -> list[MessageTyped]:
-    response = self.client.chat.completions.create(
-        model=self.model_id,
-        messages=messages,
-        max_completion_tokens=self.params.max_completion_tokens,
-        temperature=self.params.temperature,
-    )
-    return response.choices  # List of response choices
-```
+`chat()` forwards provider options such as `response_format` to the OpenAI SDK.
+On `APITimeoutError`, the wrapper retries once with a 20-minute timeout. Pass
+`fallback_on_timeout=False` to disable that wrapper retry. The client's
+`max_retries` setting controls SDK retries for the original request.
 
 **Usage:**
 
@@ -857,7 +851,15 @@ results = vector_store.search(
 
 ### Neo4jGraphStore
 
-Graph-only backend backed by Neo4j (`neo4j-graphrag`), configured via `Neo4jConfig`. Unlike the other backends, `search()` only accepts `search_mode="graph"` — there is no vector/hybrid mode. `add_documents()` stores canonical chunks and, when constructed with a `foundation_model`, extracts entities and relationships per chunk with a strict JSON Schema contract and validates each returned graph locally; `search()` fuses direct vector retrieval with graph-expanded (entity-neighbor and relationship-hop) retrieval via reciprocal-rank fusion. See [Neo4j Indexing and Graph Search](neo4j-indexing-and-search.md) for the full flow and `Neo4jGraphRetrievalConfig` tuning knobs.
+`Neo4jGraphStore` uses `Neo4jConfig` and accepts `search_mode="graph"`. Supply a
+foundation model to the store constructor or pass `model=` to `add_documents()`
+to extract entities and relationships before writing canonical chunks.
+Extraction defaults to strict `json_schema` responses and validates the graph
+locally. Set `kg_extraction_config={"response_format": "json_object"}` for
+endpoints that support JSON object mode only. During search, a single query
+embedding feeds both the direct vector and graph-expanded retrieval routes,
+whose results are combined by reciprocal-rank fusion. See
+[Neo4j Indexing and Graph Search](neo4j-indexing-and-search.md).
 
 ```python
 from ai4rag.rag.vector_store import Neo4jConfig, get_vector_store

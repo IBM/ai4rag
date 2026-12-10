@@ -262,7 +262,7 @@ class Neo4jGraphStore(BaseVectorStore):
 
     @property
     def is_kg_extraction_degraded(self) -> bool:
-        """Whether the latest KG extraction exceeded its skipped-chunk budget."""
+        """Whether the latest KG extraction exceeded its skip budget, skipped every chunk, or tripped the breaker."""
         return self._kg_extraction_degraded
 
     def _ensure_canonical_schema(self) -> None:
@@ -338,13 +338,12 @@ class Neo4jGraphStore(BaseVectorStore):
         :meth:`build_knowledge_graph_from_documents`.
 
         When *model* is provided via kwargs, entity extraction runs before the
-        canonical chunks are persisted: chunks are sent to the LLM, and only
-        after every chunk has been extracted are the ``Chunk``/``Document``
-        nodes written and the resulting ``__Entity__`` nodes linked with
-        ``FROM_CHUNK`` relationships, so ``search(mode="graph")`` can expand
-        context via the knowledge graph. A degraded extraction aborts before
-        any write, leaving no partial collection behind for the experiment to
-        reuse.
+        canonical chunks are persisted. Once extraction completes, the store
+        writes ``Chunk`` and ``Document`` nodes and links the resulting
+        ``__Entity__`` nodes with ``FROM_CHUNK`` relationships for
+        ``search(search_mode="graph")``. An extraction that raises stops before
+        writing collection data. With ``partial_failure_policy="degrade"``,
+        extraction can complete with a partial graph.
 
         Parameters
         ----------
@@ -449,8 +448,8 @@ class Neo4jGraphStore(BaseVectorStore):
         """Extract one canonical chunk per request and return the graphs to persist.
 
         This method only performs extraction; it never writes to Neo4j.  The
-        caller persists the canonical chunks and the returned graphs together
-        once extraction has completed, so a degraded run leaves nothing behind.
+        caller persists canonical chunks and the returned graphs once extraction
+        completes under the configured failure policy.
         """
         chunks = [chunk for chunk in chunks if chunk.text.strip()]
         if not chunks:
@@ -523,7 +522,7 @@ class Neo4jGraphStore(BaseVectorStore):
                 )
 
             async def _request(chunk: AI4RAGChunk):
-                """Issue one request without holding a slot during retry backoff."""
+                """Hold one concurrency slot for the request and its retries."""
                 if rate_limit_breaker.is_set():
                     raise _abort_error()
                 async with sem:

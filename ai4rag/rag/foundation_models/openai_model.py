@@ -65,9 +65,9 @@ class OpenAIFoundationModel(BaseFoundationModel[OpenAI, dict[str, Any] | OpenAIM
 
         On ``APITimeoutError``, retries once with a 20-minute timeout
         and no client-level retries to accommodate slow (CPU-deployed)
-        models. Callers that own their retry budget can pass
-        ``fallback_on_timeout=False`` so every attempt is a single HTTP
-        request.
+        models. Pass ``fallback_on_timeout=False`` to propagate the timeout
+        from the SDK. The client's ``max_retries`` setting still controls SDK
+        retries for the original request.
 
         Parameters
         ----------

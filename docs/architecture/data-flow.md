@@ -161,7 +161,11 @@ embeddings = embedding_model.embed_documents([chunk.text for chunk in chunks])
 
 ### Vector Store Insertion
 
-The backend is selected by `vector_store_config` (a `MilvusConfig`, `MilvusLiteConfig`, `PGVectorConfig`, or `Neo4jConfig`) passed to `AI4RAGExperiment`. The experiment resolves the concrete store once via `get_vector_store`, which talks **directly** to the configured backend (a remote Milvus server, embedded Milvus Lite, PostgreSQL/pgvector, or Neo4j) — there is no intermediary API server between ai4rag and the vector database. The batch-insertion walkthrough below describes Milvus/PGVector; Neo4j's indexing flow (per-chunk entity/relationship extraction) is documented separately in [Neo4j Indexing and Graph Search](neo4j-indexing-and-search.md).
+`vector_store_config` selects the backend for `AI4RAGExperiment`. Each uncached
+candidate opens a store through `get_vector_store()` and connects directly to
+remote Milvus, embedded Milvus Lite, PostgreSQL/pgvector, or Neo4j. The example
+below shows Milvus insertion. See [Neo4j Indexing and Graph Search](neo4j-indexing-and-search.md)
+for the per-chunk extraction and graph-write flow.
 
 **Vector Store Selection:**
 
@@ -199,7 +203,8 @@ for idx in range(0, len(data), 2048):
 
 ### Collection Reuse
 
-**Key Optimization:** Collections are reused when `indexing_params` match:
+Collections are reused when their indexing settings match. For example, a
+vector-search candidate's `indexing_params` include these values.
 
 ```python
 indexing_params = {
@@ -207,22 +212,24 @@ indexing_params = {
         "chunking_method": "recursive",
         "chunk_size": 512,
         "chunk_overlap": 128,
+        "include_metadata": False,
     },
     "embedding": {
         "model_id": "ollama/nomic-embed-text:latest",
-        "distance_metric": "cosine",
-        "embedding_dimension": 768,
-        "context_length": 8192,
-    }
+        "embedding_params": {"embedding_dimension": 768, "context_length": 8192},
+    },
 }
 ```
 
 **Reuse Logic:**
 
-1. Hash `indexing_params` to generate canonical representation
-2. Check `results.collection_names` for matching params
-3. If match found, reuse `collection_name` (skip chunking, embedding, insertion)
-4. If no match, create new collection
+1. Look up matching indexing settings through `results.get_existing_collection()`.
+2. Open the store with the existing collection name when one is found. The experiment then skips chunking and insertion.
+3. Otherwise, build a new collection and register it with `results.register_collection()` before retrieval starts.
+
+Neo4j comparisons include the extraction model, temperature, and graph content
+settings. Concurrency, retry, and failure-policy settings are excluded from the
+comparison. See [Collection reuse and indexes](neo4j-indexing-and-search.md#collection-reuse-and-indexes).
 
 **Performance Impact:**
 
@@ -805,15 +812,9 @@ def _run_iteration():
 
 **Level 1: Results Cache (entire evaluation)**
 
-```python
-def results.evaluation_explored_or_cached(indexing_params, rag_params) -> float | None:
-    cache_key = hash((indexing_params, rag_params))
-    if cache_key in cached_evaluations:
-        return cached_evaluations[cache_key]["final_score"]
-    return None
-```
-
-If exact `(indexing_params, rag_params)` evaluated before, return cached score immediately.
+`ExperimentResults.evaluation_explored_or_cached()` compares the indexing and
+RAG settings with stored evaluations. A cached score, including `0.0`, returns
+immediately.
 
 `rag_params` includes `template_id`, so different templates are evaluated separately.
 The template ID is excluded from `indexing_params`, allowing collection reuse across
@@ -821,15 +822,10 @@ templates when their indexing settings match.
 
 **Level 2: Collection Reuse (indexing only)**
 
-```python
-def results.get_existing_collection(indexing_params) -> str | None:
-    cache_key = hash(indexing_params)
-    if cache_key in existing_collections:
-        return existing_collections[cache_key]["collection_name"]
-    return None
-```
-
-If `indexing_params` match but `rag_params` differ, reuse collection (skip indexing, but re-run retrieval/generation/evaluation).
+`ExperimentResults.get_existing_collection()` looks up a collection using
+the indexing settings. A candidate can reuse an index built by an earlier
+candidate that failed during retrieval, generation, or evaluation. It still
+runs its own retrieval, generation, and evaluation.
 
 **Cache Hit Rates:**
 
@@ -923,7 +919,7 @@ separate from the per-question evaluation JSON records.
 `LocalEventHandler` writes `pattern.json`, `evaluation_results.json`, and optional
 `conversations.json` under the published pattern's directory. `KFPEventHandler`
 retains the same records in memory. For Neo4j patterns, `settings.graph_extraction`
-contains the extraction policy; `settings.knowledge_graph` is no longer published.
+contains the validated extraction policy with its effective defaults.
 See [Event Handlers](../user-guide/event-handlers.md) for the full schema.
 
 ---
@@ -958,15 +954,9 @@ then upserts the returned vectors using its own batch size.
 
 **Cache Key:**
 
-```python
-cache_key = hash((
-    chunking_method,
-    chunk_size,
-    chunk_overlap,
-    embedding_model_id,
-    embedding_dimension
-))
-```
+Collection lookup compares chunking and embedding settings. Neo4j also
+compares the extraction model and graph content settings. See the
+[collection reuse flow](#collection-reuse).
 
 **Reuse Rate:**
 - Typical search spaces: 40-60% reuse
