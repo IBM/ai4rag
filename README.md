@@ -51,7 +51,7 @@ When using the MaaS backend, ai4rag relies on:
 - **Embeddings** — Text embeddings via the `embeddings` endpoint (e.g. for indexing and query encoding). Because `models.list()` carries no metadata, embedding dimension and context length are auto-detected at construction (or supplied via `params`).
 - **Chat / completions** — Foundation model integration for answer generation when evaluating RAG patterns.
 
-Vector storage is independent of MaaS: `ai4rag` connects directly to remote Milvus, embedded Milvus Lite, or PostgreSQL/pgvector via the config classes in `ai4rag.rag.vector_store` (see [Vector stores](#vector-stores) below).
+`ai4rag` connects directly to remote Milvus, embedded Milvus Lite, PostgreSQL/pgvector, and Neo4j through the config classes in `ai4rag.rag.vector_store`. See [Vector stores](#vector-stores).
 
 ## Vector stores
 
@@ -60,7 +60,7 @@ ai4RAG talks to the vector store directly through provider-specific clients — 
 - **`MilvusConfig`** — remote Milvus server or Zilliz Cloud only. `uri` must be a `http(s)://` URL (TLS and self-signed CAs via `ca_cert`); anything else (a bare host, a file path, an empty string) raises `ValueError`. This is a deliberate safety check: a mistyped or unreachable `MILVUS_URI` now fails loudly instead of silently falling back to a throwaway local database. Supports hybrid search (dense + BM25).
 - **`MilvusLiteConfig`** — the embedded, zero-server **Milvus Lite** engine, backed by a local `db_path` file (default `"./ai4rag_milvus_lite.db"`) — no setup required, ideal for local development and small-scale workloads. Also supports hybrid search (dense + BM25); rejects `http(s)://` values (use `MilvusConfig` for those).
 - **`PGVectorConfig`** — PostgreSQL with the `pgvector` extension. Hybrid search (dense + `tsvector` full-text).
-- **`Neo4jConfig`** — Neo4j (with APOC), for graph-based RAG. For a server certificate issued by a publicly trusted CA, use a `neo4j+s://` or `bolt+s://` URI. For a private or self-signed CA, supply `ca_cert`; ai4rag automatically configures encrypted, CA-verified transport. `add_documents()` extracts entities and relationships into a per-collection knowledge graph; `search_mode="graph"` is the only supported mode (no vector/hybrid search). See the [Neo4j Indexing and Graph Search](https://ibm.github.io/ai4rag/latest/architecture/neo4j-indexing-and-search/) architecture doc.
+- **`Neo4jConfig`** — Neo4j with APOC for `search_mode="graph"`. For a server certificate issued by a publicly trusted CA, use a `neo4j+s://` or `bolt+s://` URI. For a private or self-signed CA, supply `ca_cert` to enable encrypted, CA-verified transport. Knowledge-graph extraction defaults to strict `json_schema` responses. For a model endpoint that supports JSON object mode only, pass `kg_extraction_config={"response_format": "json_object"}` to the experiment. See [Neo4j Indexing and Graph Search](https://ibm.github.io/ai4rag/latest/architecture/neo4j-indexing-and-search/).
 
 Each config is a frozen dataclass with a `.from_env()` constructor and an `env_vars` attribute listing the environment variables it reads (e.g. `MILVUS_URI` for `MilvusConfig`, `MILVUS_LITE_DB_PATH` for `MilvusLiteConfig`, `PGVECTOR_HOST` for `PGVectorConfig`).
 

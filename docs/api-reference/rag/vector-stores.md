@@ -82,23 +82,21 @@ per-chunk KG extractor, and `search()` only accepts `search_mode="graph"`. See
 [Neo4j Indexing and Graph Search](../../architecture/neo4j-indexing-and-search.md)
 for the full indexing/retrieval flow.
 
-`Neo4jGraphStore` accepts `kg_extraction_config.max_completion_tokens` as a positive
-integer, defaulting to `1024`, in both constrained and free extraction modes. This
-limit overrides the completion-token limit for extraction calls without changing
-the model's answer-generation parameters. The same config can be passed to
-`AI4RAGExperiment`. `kg_extraction_config.response_format` accepts
-`json_schema` (default, strict and fully required) or `json_object` for
-structured-output-capable and legacy endpoints respectively. Entity extraction
-sends one chunk per request and processes `kg_extraction_config.max_concurrent`
-requests concurrently (default `4`); pass `kg_max_concurrent` to
-`Neo4jGraphStore.add_documents()` to override it for a single call. The endpoint
-must accept OpenAI-compatible `json_schema`
-structured output; vLLM supports it by default through xgrammar guided
-decoding, with no additional serving flags. In constrained mode,
-`kg_extraction_config.node_labels` and `kg_extraction_config.relationship_types`
-override the default seven-label/six-type taxonomy; both are reflected in the
-prompt and, for `json_schema`, in the response-format `enum` constraints. They
-only apply to constrained mode and are part of the collection-reuse key.
+Pass `kg_extraction_config` to `Neo4jGraphStore` or `AI4RAGExperiment`. Each
+request carries one chunk and uses `max_completion_tokens` (default `2048`) as
+its extraction-specific completion limit in both extraction modes. Set
+`max_concurrent` (default `4`) on the config or pass `kg_max_concurrent` to
+`add_documents()` for a single call.
+
+`response_format` defaults to strict `json_schema`. Set it to `json_object`
+for endpoints that support JSON object mode only. In constrained mode,
+`node_labels` and `relationship_types` override the default seven-label,
+six-type taxonomy and constrain the response schema. In free mode, provide
+positive `max_entities_per_chunk` and `max_relationships_per_chunk` limits.
+
+The default `partial_failure_policy="raise"` and `max_skipped_chunks=0`
+reject failed extractions. Use `partial_failure_policy="degrade"` to allow
+partial results. See the [extraction flow and retry options](../../architecture/neo4j-indexing-and-search.md#knowledge-graph-extraction).
 
 ::: ai4rag.rag.vector_store.neo4j
     options:

@@ -133,6 +133,11 @@ class AI4RAGExperiment:
     inference_max_threads : int, default=10
         Defines the number of threads to use during generation model inference.
 
+    kg_extraction_config : dict[str, Any] | None, default=None
+        Neo4j knowledge-graph extraction settings, including taxonomy, response
+        format, concurrency, and retry and failure policies. With ``None``,
+        extraction uses the defaults of ``Neo4jGraphStore``.
+
     Attributes
     ----------
     benchmark_data : BenchmarkData
