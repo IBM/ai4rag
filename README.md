@@ -77,7 +77,7 @@ clients add deployment-mounted CA bundles. See
 for explicit bundle settings and automatic mounted-bundle discovery.
 
 For OCR and audio ingestion, install `ai4rag[text-extraction]`. This extra includes
-`rapidocr~=3.9.2`, `onnxruntime~=1.25.0`, and `huggingface-hub>=0.30,<2` along with
+`rapidocr~=3.9.2`, `onnxruntime~=1.32.0`, and `huggingface-hub>=0.30,<2` along with
 Docling's conversion and audio dependencies. Both the core package and this extra
 require `docling-slim~=2.145.0`, including upstream security fixes.
 Audio extraction also requires the system `ffmpeg` executable on `PATH` with

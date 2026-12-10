@@ -50,7 +50,7 @@ package mirrors when upgrading.
     Text extraction from born-digital documents (PDF, DOCX, Markdown, HTML, …) works out of the box.
     Scanned PDFs/images (via RapidOCR) and audio transcription (via a local Hugging Face Whisper model)
     additionally require the `text-extraction` extra, which pulls in `torch`, `docling-ibm-models`,
-    `rapidocr~=3.9.2`, `onnxruntime~=1.25.0`, `huggingface-hub>=0.30,<2`, and the audio dependencies:
+    `rapidocr~=3.9.2`, `onnxruntime~=1.32.0`, `huggingface-hub>=0.30,<2`, and the audio dependencies:
 
     ```bash
     pip install "ai4rag[text-extraction] @ git+https://github.com/IBM/ai4rag.git@main"
@@ -112,7 +112,7 @@ uv sync --extra docs        # documentation tools only
 
 | Extra | Dependencies | Purpose |
 |-------|-------------|---------|
-| `text-extraction` | `docling-slim~=2.145.0` conversion/audio extras, `huggingface-hub>=0.30,<2`, `rapidocr~=3.9.2`, `onnxruntime~=1.25.0` | OCR and audio ingestion |
+| `text-extraction` | `docling-slim~=2.145.0` conversion/audio extras, `huggingface-hub>=0.30,<2`, `rapidocr~=3.9.2`, `onnxruntime~=1.32.0` | OCR and audio ingestion |
 | `test` | `pytest`, `pytest-cov`, `pytest-mock` | Testing tools |
 | `code_check` | `black`, `pylint`, `isort` | Code quality tools |
 | `docs` | `mkdocs`, `mkdocs-material` | Documentation tools |
