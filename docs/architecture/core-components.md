@@ -82,9 +82,10 @@ When inference returns agent conversations, each `EvaluationResult` retains them
 its optional `conversations` field alongside evaluation scores. They are available
 through `experiment.results` and `EvaluationResult.to_dict()`. Pattern publication
 reads them from that result and forwards them to the event handler, including
-when the best warm-start candidate is renamed to `PatternA`. Neo4j patterns publish
-their extraction policy as `settings.graph_extraction`, replacing the previous
-`settings.knowledge_graph` block. See [Event Handlers](../user-guide/event-handlers.md).
+when the best warm-start candidate is renamed to `PatternA`. The experiment uses
+`build_pattern_payload()` from `ai4rag.core.experiment.pattern_payload` to serialize
+each published pattern. For Neo4j, `settings.graph_extraction` contains the
+effective extraction settings. See [Event Handlers](../user-guide/event-handlers.md).
 
 `ExperimentResults.get_best_evaluations()` sorts results by descending
 `final_score`, placing `None` scores last. Its `k` argument limits the returned
@@ -144,6 +145,7 @@ sequenceDiagram
         activate VS
         VS-->>Exp: indexing complete
         deactivate VS
+        Note over Exp: Register the completed collection for reuse
 
         Exp->>RAG: instantiate class selected by config.template_id
         activate RAG
@@ -166,8 +168,8 @@ sequenceDiagram
 
 **Key Features:**
 
-1. **Results Caching**: Checks if identical `indexing_params` + `rag_params` have been evaluated before; `rag_params` includes `template_id`, so different templates receive separate evaluations
-2. **Collection Reuse**: Reuses vector store collections when `indexing_params` match, including across templates; Neo4j indexing settings also include the extraction model and graph extraction configuration. A collection becomes reusable as soon as its index is built, so a pattern that fails during retrieval, generation, or evaluation does not force the next candidate to rebuild it
+1. **Results Caching** compares the candidate's indexing and RAG settings with previous evaluations. `rag_params` includes `template_id`, so each template receives a separate evaluation.
+2. **Collection Reuse** matches indexing settings across candidates and templates. Neo4j matches the extraction model and the settings used to define graph content. A collection becomes reusable after indexing succeeds, even if the candidate later fails during retrieval, generation, or evaluation.
 3. **Parallel Query Execution**: Uses `ThreadPoolExecutor` (max 10 threads) for concurrent question processing
 4. **Event Streaming**: Notifies event handler at each step (chunking, embedding, retrieval, generation, evaluation)
 5. **Error Handling**: Wraps errors in domain-specific exceptions (`IndexingError`, `GenerationError`, `EvaluationError`)
@@ -671,7 +673,7 @@ The `ExperimentExceptionHandler` can be extended to customize error handling beh
 ## Performance Considerations
 
 **Collection Reuse:**
-- Vector store collections are reused when `indexing_params` match
+- Vector store collections are reused when their indexing settings match. For Neo4j, the reuse comparison excludes extraction concurrency, retry, and failure-policy settings.
 - A built index is recorded before retrieval starts, so a failed pattern still leaves it reusable
 - Avoids re-embedding and re-indexing documents for identical chunking/embedding configs
 - Significant speedup when search space varies only retrieval/generation params

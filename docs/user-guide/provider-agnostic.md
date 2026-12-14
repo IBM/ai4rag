@@ -128,22 +128,20 @@ Concrete implementations inherit from these bases and provide provider-specific 
 **Interface**:
 
 ```python
-from ai4rag.rag.foundation_models.base_model import BaseFoundationModel
+from abc import ABC, abstractmethod
 
-class BaseFoundationModel:
-    def __init__(self, client, model_id, params, ...):
-        self.client = client
-        self.model_id = model_id
-        self.params = params
+from ai4rag.rag.foundation_models.base_model import MessageTyped
 
+
+class BaseFoundationModel(ABC):
     @abstractmethod
-    def chat(self, messages: list[MessageTyped]) -> list[MessageTyped]:
+    def chat(self, messages: list[MessageTyped], **kwargs) -> list[MessageTyped]:
         """Generate text based on conversation history."""
 ```
 
 **What implementations must provide**:
 
-- `chat()`: Take a list of messages (role + content) and return the model's response
+- `chat()` takes a list of messages with role and content and accepts provider-specific keyword options. A model used for Neo4j extraction must support the configured `response_format` and extraction-specific `max_completion_tokens`. The extractor passes `fallback_on_timeout=False` so it can manage retries for wrappers with an extended-timeout fallback.
 
 **Current implementations**:
 
@@ -364,7 +362,7 @@ class MyCustomFoundationModel(BaseFoundationModel):
             user_message_text="Your custom user prompt template",  # Optional
         )
 
-    def chat(self, messages: list[MessageTyped]) -> list[MessageTyped]:
+    def chat(self, messages: list[MessageTyped], **kwargs) -> list[MessageTyped]:
         """Call your custom LLM API."""
         # Transform messages to your API format
         response = self.client.generate(
@@ -493,11 +491,12 @@ allowed only for local or in-cluster hosts. `neo4j+ssc://` and `bolt+ssc://` are
 because they bypass certificate verification. Passwords and CA text are excluded from
 `Neo4jConfig` representations.
 
-`max_transaction_retry_time` bounds how long the driver retries a single transiently
-failing managed transaction. Lower it when a failure is deterministic — for example a
-heap exhaustion during graph expansion, which raises `Neo4jMemoryError` — so the error is
-reported instead of retried for the full budget. The other two timeouts, along with this
-one, must be positive numbers.
+`liveness_check_timeout` sets how long a pooled connection can sit idle before
+the driver checks it on reuse. `max_connection_lifetime` sets the maximum age for
+a pooled connection. `max_transaction_retry_time` sets the retry budget for a
+managed transaction such as a graph write. Graph expansion uses an auto-commit
+read and raises `Neo4jMemoryError` on heap exhaustion. All three settings take
+positive numbers in seconds. See [Neo4j Indexing and Graph Search](../architecture/neo4j-indexing-and-search.md).
 
 Each config class is a frozen, keyword-only dataclass with a `.from_env()` classmethod that builds an instance from the environment variables above:
 

@@ -119,18 +119,31 @@ Vector backends (Milvus, Milvus Lite, pgvector) accept `agentic_rag` (default) o
 use `AgenticRAG`; sequential uses `SequentialRAG`. The selected ID is retained in
 results and streamed patterns.
 
-For Neo4j patterns, `settings.graph_extraction` contains the extraction policy, for example:
+For Neo4j patterns, `settings.graph_extraction` contains the validated extraction
+settings with their defaults resolved. For example, an experiment configured
+for free extraction with per-chunk limits of three entities and four
+relationships publishes the following settings.
 
 ```python
-{"mode": "free", "max_entities_per_chunk": 3, "max_relationships_per_chunk": 4}
+{
+    "mode": "free",
+    "max_completion_tokens": 2048,
+    "response_format": "json_schema",
+    "max_skipped_chunks": 0,
+    "partial_failure_policy": "raise",
+    "max_retries": 4,
+    "retry_base_seconds": 1.0,
+    "sdk_max_retries": 0,
+    "rate_limit_breaker_threshold": 12,
+    "max_concurrent": 4,
+    "fail_on_empty_kg": True,
+    "max_entities_per_chunk": 3,
+    "max_relationships_per_chunk": 4,
+}
 ```
 
-This replaces `settings.knowledge_graph`; the published settings no longer contain a
-separate extraction-model block. Retrieval controls remain in `settings.retrieval`.
-
-For graph mode, `_stream_finished_pattern()` copies the effective
-`Neo4jGraphRetrievalConfig` options into `settings.retrieval`. For example, with an
-explicit `route_k=12`:
+For graph mode, `settings.retrieval` contains the effective
+`Neo4jGraphRetrievalConfig` options. This example uses an explicit `route_k=12`.
 
 ```python
 {

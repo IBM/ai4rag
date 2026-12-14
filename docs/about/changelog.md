@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.28.0](https://github.com/IBM/ai4rag/releases/tag/v0.28.0)
+
+### Added
+
+- **Neo4j** — `kg_extraction_config` supports custom entity labels and relationship types in constrained mode, along with controls for concurrency, retries, and partial extraction failures.
+- **Neo4j** — `Neo4jConfig` exposes connection liveness checks, maximum connection lifetime, and transaction retry time through Python settings and environment variables.
+- **Foundation models** — `OpenAIFoundationModel.chat()` accepts `fallback_on_timeout=False` to disable its extended-timeout retry.
+
+### Changed
+
+- **Neo4j** — knowledge-graph extraction uses strict `json_schema` responses by default, with `json_object` available for older endpoints. The defaults increase to four concurrent requests and 2,048 completion tokens per chunk.
+- **Neo4j** — indexing writes entities and relationships in batches, merges same-name entities of the same type within each collection, and defers creation of the vector index until indexing or search.
+- **Neo4j** — graph search shares one query embedding across both retrieval routes and scopes multi-hop expansion to the current collection.
+- **Experiment** — Neo4j pattern events report effective extraction settings, and changes to concurrency or retry limits reuse the same collection when graph content settings match.
+- **Dependencies** — updated the lockfile from `filelock` 4.2.6 to 4.3.0.
+
+### Fixed
+
+- **Neo4j** — extraction retries transient failures with backoff, stops after sustained rate limiting, and fails on skipped chunks by default. Valid entity-free responses count as successful extractions, and a failed extraction leaves no partial collection data.
+- **Neo4j** — graph search reduces memory pressure by counting distinct related entities and raises `Neo4jMemoryError` immediately if Neo4j exhausts its heap.
+- **Experiment** — a completed index can be reused by later candidates even when retrieval, generation, or evaluation fails for the candidate that built it.
+
+### Removed
+
+- **Neo4j** — removed `Neo4jGraphStore.resolve_entities()` and the `on_error` parameter of `build_knowledge_graph_from_documents()`. Use `kg_extraction_config.partial_failure_policy` to configure extraction error handling.
+- **Neo4j** — removed `NEXT_CHUNK` links from new collection writes. Chunks retain their document ID and sequence number.
+
+### Deprecated
+
+- **Neo4j** — `perform_entity_resolution` is deprecated on `build_knowledge_graph_from_documents()`. Ingestion now merges matching entities automatically.
+
+---
+
 ## [0.27.0](https://github.com/IBM/ai4rag/releases/tag/v0.27.0)
 
 ### Added
