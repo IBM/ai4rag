@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.28.1](https://github.com/IBM/ai4rag/releases/tag/v0.28.1)
+
+### Changed
+
+- **Dependencies** — raised the `text-extraction` extra's ONNX Runtime requirement from `~=1.25.0` to `~=1.32.0` and updated the lockfile from 1.25.1 to 1.32.0.
+
+---
+
 ## [0.28.0](https://github.com/IBM/ai4rag/releases/tag/v0.28.0)
 
 ### Added
