@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # -----------------------------------------------------------------------------
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Literal, TypeAlias, TypedDict
+from typing import Any, Literal, NotRequired, TypeAlias, TypedDict
 
 from ai4rag import logger
 from ai4rag.core.experiment.benchmark_data import BenchmarkData
@@ -46,6 +46,8 @@ class RAGParamsType(TypedDict):
     number_of_chunks: int
     retrieval_method: Literal["simple", "window"]
     search_mode: Literal["vector", "hybrid", "graph"]
+    graph_route_k: NotRequired[int]
+    graph_semantic_weight: NotRequired[float]
     ranker_strategy: str
     ranker_k: int
     ranker_alpha: int | float
@@ -242,6 +244,8 @@ def get_retrieval_params(rag_params: RAGParamsType) -> RAGRetrievalParamsType:
         AI4RAGParamNames.NUMBER_OF_CHUNKS: rag_params.get(AI4RAGParamNames.NUMBER_OF_CHUNKS),
         AI4RAGParamNames.SEARCH_MODE: rag_params.get(AI4RAGParamNames.SEARCH_MODE),
         AI4RAGParamNames.RETRIEVAL_METHOD: rag_params.get(AI4RAGParamNames.RETRIEVAL_METHOD),
+        AI4RAGParamNames.GRAPH_ROUTE_K: rag_params.get(AI4RAGParamNames.GRAPH_ROUTE_K),
+        AI4RAGParamNames.GRAPH_SEMANTIC_WEIGHT: rag_params.get(AI4RAGParamNames.GRAPH_SEMANTIC_WEIGHT),
         AI4RAGParamNames.RANKER_STRATEGY: rag_params.get(AI4RAGParamNames.RANKER_STRATEGY),
         AI4RAGParamNames.RANKER_K: rag_params.get(AI4RAGParamNames.RANKER_K),
         AI4RAGParamNames.RANKER_ALPHA: rag_params.get(AI4RAGParamNames.RANKER_ALPHA),
