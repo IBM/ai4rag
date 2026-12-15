@@ -823,7 +823,8 @@ def _build_graph_retrieval_query(
         + "WITH candidate, graph_strength, "
         + f"coalesce(vector.similarity.cosine(candidate.{_SCHEMA.EMBEDDING}, $query_vector), 0.0) AS semantic_score "
         + "WITH candidate, graph_strength, "
-        + "0.8 * semantic_score + 0.2 * graph_strength / (1.0 + graph_strength) AS score "
+        + "$semantic_weight * semantic_score "
+        + "+ (1.0 - $semantic_weight) * graph_strength / (1.0 + graph_strength) AS score "
         + f"ORDER BY score DESC, graph_strength DESC, candidate.{_SCHEMA.ID} ASC LIMIT $top_k "
         + f"RETURN candidate.{_SCHEMA.TEXT} AS text, score, "
         + f"candidate.{_SCHEMA.DOCUMENT_ID} AS document_id, candidate.{_SCHEMA.METADATA} AS metadata"
@@ -850,6 +851,8 @@ def _validate_neo4j_search_params(
     # pylint: enable=duplicate-code
 
     graph_hops = kwargs.get("graph_hops", 0)
+    graph_route_k = kwargs.get("graph_route_k")
+    graph_semantic_weight = kwargs.get("graph_semantic_weight", 0.8)
     entity_neighbor_limit = kwargs.get("entity_neighbor_limit", 5)
     entity_pivot_limit = kwargs.get("entity_pivot_limit", 3)
     entity_relationship_hops = kwargs.get("entity_relationship_hops", 1)
@@ -861,6 +864,14 @@ def _validate_neo4j_search_params(
         )
     if not isinstance(entity_neighbor_limit, int) or entity_neighbor_limit < 0:
         raise ValueError(f"entity_neighbor_limit must be a non-negative integer, got {entity_neighbor_limit!r}.")
+    if graph_route_k is not None and (
+        not isinstance(graph_route_k, int) or isinstance(graph_route_k, bool) or graph_route_k < 1
+    ):
+        raise ValueError(f"graph_route_k must be a positive integer or omitted, got {graph_route_k!r}.")
+    if not isinstance(graph_semantic_weight, (int, float)) or isinstance(graph_semantic_weight, bool):
+        raise ValueError(f"graph_semantic_weight must be a number, got {graph_semantic_weight!r}.")
+    if not 0 <= graph_semantic_weight <= 1:
+        raise ValueError(f"graph_semantic_weight must be between 0 and 1, inclusive, got {graph_semantic_weight!r}.")
     for name, value in {
         "entity_pivot_limit": entity_pivot_limit,
         "entity_relationship_hops": entity_relationship_hops,

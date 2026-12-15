@@ -596,7 +596,8 @@ def test_balanced_graph_query_limits_pivots_hops_and_related_chunks():
     assert "UNWIND hits AS hit" in query
     assert "sum(hit.strength) AS graph_strength" in query
     assert "vector.similarity.cosine(candidate.embedding, $query_vector)" in query
-    assert "0.8 * semantic_score + 0.2 * graph_strength / (1.0 + graph_strength)" in query
+    assert "$semantic_weight * semantic_score" in query
+    assert "(1.0 - $semantic_weight) * graph_strength / (1.0 + graph_strength)" in query
     assert "LIMIT $top_k" in query
     assert "ORDER BY score DESC, graph_strength DESC, candidate.id ASC" in query
     assert "RETURN candidate.text AS text" in query

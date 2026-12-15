@@ -331,6 +331,8 @@ class TestGetDefaultSearchSpaceParameters:
 
         assert "search_mode" in param_map
         assert param_map["search_mode"].values == ("graph",)
+        assert param_map["graph_route_k"].values == (10, 20, 30)
+        assert param_map["graph_semantic_weight"].values == (0.7, 0.8, 0.9)
 
         assert param_map["chunk_size"].values == (1024,), "chunk_size must be fixed at 1024 for neo4j"
         assert param_map["chunk_overlap"].values == (0, 64), "Neo4j must allow zero overlap and the 64-token default"
@@ -361,6 +363,8 @@ class TestAI4RAGSearchSpaceHybridDefaults:
         ss = AI4RAGSearchSpace(params=list(_REQUIRED_PARAMS), vector_store_type="neo4j")
 
         assert ss["search_mode"].values == ("graph",)
+        assert ss["graph_route_k"].values == (10, 20, 30)
+        assert ss["graph_semantic_weight"].values == (0.7, 0.8, 0.9)
         assert {combination["search_mode"] for combination in ss.combinations} == {"graph"}
         assert "ranker_strategy" not in {param.name for param in ss.params}
 
