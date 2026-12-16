@@ -48,6 +48,7 @@ class RAGParamsType(TypedDict):
     search_mode: Literal["vector", "hybrid", "graph"]
     graph_route_k: NotRequired[int]
     graph_semantic_weight: NotRequired[float]
+    entity_pivot_limit: NotRequired[int]
     ranker_strategy: str
     ranker_k: int
     ranker_alpha: int | float
@@ -246,6 +247,7 @@ def get_retrieval_params(rag_params: RAGParamsType) -> RAGRetrievalParamsType:
         AI4RAGParamNames.RETRIEVAL_METHOD: rag_params.get(AI4RAGParamNames.RETRIEVAL_METHOD),
         AI4RAGParamNames.GRAPH_ROUTE_K: rag_params.get(AI4RAGParamNames.GRAPH_ROUTE_K),
         AI4RAGParamNames.GRAPH_SEMANTIC_WEIGHT: rag_params.get(AI4RAGParamNames.GRAPH_SEMANTIC_WEIGHT),
+        AI4RAGParamNames.ENTITY_PIVOT_LIMIT: rag_params.get(AI4RAGParamNames.ENTITY_PIVOT_LIMIT),
         AI4RAGParamNames.RANKER_STRATEGY: rag_params.get(AI4RAGParamNames.RANKER_STRATEGY),
         AI4RAGParamNames.RANKER_K: rag_params.get(AI4RAGParamNames.RANKER_K),
         AI4RAGParamNames.RANKER_ALPHA: rag_params.get(AI4RAGParamNames.RANKER_ALPHA),
