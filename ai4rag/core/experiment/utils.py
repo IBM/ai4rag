@@ -72,6 +72,10 @@ class RAGRetrievalParamsType(TypedDict):
     ranker_strategy: str | None
     ranker_k: int | None
     ranker_alpha: int | float | None
+    # These graph retrieval parameters are used only with the Neo4j vector store provider.
+    graph_route_k: NotRequired[int]
+    graph_semantic_weight: NotRequired[float]
+    entity_pivot_limit: NotRequired[int]
 
 
 def query_rag(rag: BaseRAGTemplate, questions: list[str], max_threads: int = 10) -> list[dict[str, Any]]:
@@ -228,12 +232,15 @@ def get_retrieval_params(rag_params: RAGParamsType) -> RAGRetrievalParamsType:
     ----------
     rag_params : RAGParamsType
         Candidate settings containing ``retrieval_method``, ``window_size``,
-        ``number_of_chunks``, and ``search_mode``.
+        ``number_of_chunks``, and ``search_mode``. Neo4j candidates may also
+        provide ``graph_route_k``, ``graph_semantic_weight``, and
+        ``entity_pivot_limit``.
 
     Returns
     -------
     RAGRetrievalParamsType
-        The four required retrieval settings and nullable ranker settings.
+        The four required retrieval settings, optional Neo4j-only graph retrieval
+        settings, and nullable ranker settings.
 
     Raises
     ------

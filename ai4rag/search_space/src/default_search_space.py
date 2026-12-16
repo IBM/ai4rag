@@ -38,10 +38,10 @@ def get_default_ai4rag_search_space_parameters(vector_store_type: str = "milvus"
     vector_store_type : str, default="milvus"
         Type of vector store. Supported values are listed in
         :data:`ai4rag.rag.vector_store.config.SUPPORTED_PROVIDERS`. Neo4j
-    supports only graph search, so its search mode is fixed to ``"graph"``
-    and chunk_size/chunk_overlap are fixed at 1024/64. Neo4j also optimizes
-    the retrieval-only ``graph_route_k``, ``graph_semantic_weight``, and
-    ``entity_pivot_limit`` dimensions.
+        supports only graph search, so its search mode is fixed to ``"graph"``
+        and chunk_size/chunk_overlap are fixed at 1024/64. Neo4j also optimizes
+        the retrieval-only ``graph_route_k``, ``graph_semantic_weight``, and
+        ``entity_pivot_limit`` dimensions.
 
     Returns
     -------
