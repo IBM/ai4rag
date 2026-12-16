@@ -402,6 +402,27 @@ class AI4RAGSearchSpace(SearchSpace):
         if not set(modes) <= allowed_modes:
             raise SearchSpaceValueError(f"Backend {provider!r} requires search modes {sorted(allowed_modes)}.")
 
+        graph_param_names = (
+            AI4RAGParamNames.GRAPH_ROUTE_K,
+            AI4RAGParamNames.GRAPH_SEMANTIC_WEIGHT,
+            AI4RAGParamNames.ENTITY_PIVOT_LIMIT,
+        )
+        if provider != "neo4j" and any(name in self._search_space for name in graph_param_names):
+            raise SearchSpaceValueError(f"Graph retrieval parameters are only supported by Neo4j: {graph_param_names}")
+        if provider == "neo4j":
+            graph_route_k = self[AI4RAGParamNames.GRAPH_ROUTE_K].all_values()
+            if any(not isinstance(value, int) or isinstance(value, bool) or value < 1 for value in graph_route_k):
+                raise SearchSpaceValueError("graph_route_k values must be positive integers.")
+            graph_semantic_weight = self[AI4RAGParamNames.GRAPH_SEMANTIC_WEIGHT].all_values()
+            if any(
+                not isinstance(value, (int, float)) or isinstance(value, bool) or not 0 <= value <= 1
+                for value in graph_semantic_weight
+            ):
+                raise SearchSpaceValueError("graph_semantic_weight values must be between 0 and 1, inclusive.")
+            entity_pivot_limit = self[AI4RAGParamNames.ENTITY_PIVOT_LIMIT].all_values()
+            if any(not isinstance(value, int) or isinstance(value, bool) or value < 0 for value in entity_pivot_limit):
+                raise SearchSpaceValueError("entity_pivot_limit values must be non-negative integers.")
+
     @staticmethod
     def _validate_user_params(params: list[Parameter]) -> None:
         """Validate parameters provided by the user, that will be later

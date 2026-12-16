@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # -----------------------------------------------------------------------------
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Literal, TypeAlias, TypedDict
+from typing import Any, Literal, NotRequired, TypeAlias, TypedDict
 
 from ai4rag import logger
 from ai4rag.core.experiment.benchmark_data import BenchmarkData
@@ -46,6 +46,9 @@ class RAGParamsType(TypedDict):
     number_of_chunks: int
     retrieval_method: Literal["simple", "window"]
     search_mode: Literal["vector", "hybrid", "graph"]
+    graph_route_k: NotRequired[int]
+    graph_semantic_weight: NotRequired[float]
+    entity_pivot_limit: NotRequired[int]
     ranker_strategy: str
     ranker_k: int
     ranker_alpha: int | float
@@ -69,6 +72,10 @@ class RAGRetrievalParamsType(TypedDict):
     ranker_strategy: str | None
     ranker_k: int | None
     ranker_alpha: int | float | None
+    # These graph retrieval parameters are used only with the Neo4j vector store provider.
+    graph_route_k: NotRequired[int]
+    graph_semantic_weight: NotRequired[float]
+    entity_pivot_limit: NotRequired[int]
 
 
 def query_rag(rag: BaseRAGTemplate, questions: list[str], max_threads: int = 10) -> list[dict[str, Any]]:
@@ -225,12 +232,15 @@ def get_retrieval_params(rag_params: RAGParamsType) -> RAGRetrievalParamsType:
     ----------
     rag_params : RAGParamsType
         Candidate settings containing ``retrieval_method``, ``window_size``,
-        ``number_of_chunks``, and ``search_mode``.
+        ``number_of_chunks``, and ``search_mode``. Neo4j candidates may also
+        provide ``graph_route_k``, ``graph_semantic_weight``, and
+        ``entity_pivot_limit``.
 
     Returns
     -------
     RAGRetrievalParamsType
-        The four required retrieval settings and nullable ranker settings.
+        The four required retrieval settings, optional Neo4j-only graph retrieval
+        settings, and nullable ranker settings.
 
     Raises
     ------
@@ -242,6 +252,9 @@ def get_retrieval_params(rag_params: RAGParamsType) -> RAGRetrievalParamsType:
         AI4RAGParamNames.NUMBER_OF_CHUNKS: rag_params.get(AI4RAGParamNames.NUMBER_OF_CHUNKS),
         AI4RAGParamNames.SEARCH_MODE: rag_params.get(AI4RAGParamNames.SEARCH_MODE),
         AI4RAGParamNames.RETRIEVAL_METHOD: rag_params.get(AI4RAGParamNames.RETRIEVAL_METHOD),
+        AI4RAGParamNames.GRAPH_ROUTE_K: rag_params.get(AI4RAGParamNames.GRAPH_ROUTE_K),
+        AI4RAGParamNames.GRAPH_SEMANTIC_WEIGHT: rag_params.get(AI4RAGParamNames.GRAPH_SEMANTIC_WEIGHT),
+        AI4RAGParamNames.ENTITY_PIVOT_LIMIT: rag_params.get(AI4RAGParamNames.ENTITY_PIVOT_LIMIT),
         AI4RAGParamNames.RANKER_STRATEGY: rag_params.get(AI4RAGParamNames.RANKER_STRATEGY),
         AI4RAGParamNames.RANKER_K: rag_params.get(AI4RAGParamNames.RANKER_K),
         AI4RAGParamNames.RANKER_ALPHA: rag_params.get(AI4RAGParamNames.RANKER_ALPHA),

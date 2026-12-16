@@ -440,6 +440,18 @@ class AI4RAGExperiment:
         chunking_params["include_metadata"] = chunking_params.get(AI4RAGParamNames.CHUNKING_METHOD) == "hybrid"
 
         retrieval_params = get_retrieval_params(rag_params)
+        graph_search_kwargs: dict[str, int | bool | float] | None = None
+        if retrieval_params[AI4RAGParamNames.SEARCH_MODE] == "graph":
+            base_graph_config = self.graph_retrieval_config or Neo4jGraphRetrievalConfig()
+            candidate_overrides = {
+                key: retrieval_params[key]
+                for key in Neo4jGraphRetrievalConfig.keys()
+                if key in retrieval_params and retrieval_params[key] is not None
+            }
+            graph_search_kwargs = Neo4jGraphRetrievalConfig.from_mapping(
+                {**base_graph_config.to_search_kwargs(), **candidate_overrides}
+            ).to_search_kwargs()
+            retrieval_params.update(graph_search_kwargs)
 
         foundation_model = rag_params.get(AI4RAGParamNames.FOUNDATION_MODEL)
         embedding_model = rag_params.get(AI4RAGParamNames.EMBEDDING_MODEL)
@@ -490,8 +502,8 @@ class AI4RAGExperiment:
                 "language": foundation_model.language.to_dict(),
             },
         }
-        if search_mode == "graph" and self.graph_retrieval_config:
-            rag_params["retrieval"].update(self.graph_retrieval_config.to_search_kwargs())
+        if search_mode == "graph" and graph_search_kwargs:
+            rag_params["retrieval"].update(graph_search_kwargs)
 
         logger.info("Using retrieval and generation params: %s", rag_params)
 
@@ -564,7 +576,7 @@ class AI4RAGExperiment:
                 ranker_strategy=retrieval_params.get(AI4RAGParamNames.RANKER_STRATEGY),
                 ranker_k=retrieval_params.get(AI4RAGParamNames.RANKER_K),
                 ranker_alpha=retrieval_params.get(AI4RAGParamNames.RANKER_ALPHA),
-                search_kwargs=(self.graph_retrieval_config.to_search_kwargs() if search_mode == "graph" else None),
+                search_kwargs=(graph_search_kwargs if search_mode == "graph" else None),
             )
 
             rag_pattern = template_spec.template_class(

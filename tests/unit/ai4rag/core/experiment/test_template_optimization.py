@@ -168,13 +168,39 @@ def test_failed_indexing_never_constructs_or_invokes_agent(mocker):
 def test_graph_execution_persists_effective_settings(mocker, config):
     experiment = make_experiment(make_space("neo4j"), graph_retrieval_config=config)
     _, _, retriever, query = mock_execution(mocker, experiment)
-    experiment.run_single_evaluation(experiment.search_space.combinations[0])
-    expected = Neo4jGraphRetrievalConfig.from_mapping(config or {}).to_search_kwargs()
+    candidate = experiment.search_space.combinations[0]
+    experiment.run_single_evaluation(candidate)
+    base_settings = Neo4jGraphRetrievalConfig.from_mapping(config or {}).to_search_kwargs()
+    expected = Neo4jGraphRetrievalConfig.from_mapping(
+        {
+            **base_settings,
+            "graph_route_k": candidate["graph_route_k"],
+            "graph_semantic_weight": candidate["graph_semantic_weight"],
+        }
+    ).to_search_kwargs()
     assert retriever.call_args.kwargs["search_kwargs"] == expected
     assert isinstance(query.call_args.kwargs["rag"], AgenticRAG)
     payload = experiment.event_handler.on_pattern_creation.call_args.kwargs["payload"]
     assert payload["template_id"] == "agentic_graph_rag"
     assert all(payload["settings"]["retrieval"][key] == value for key, value in expected.items())
+
+
+def test_graph_candidate_overrides_experiment_retrieval_settings(mocker):
+    experiment = make_experiment(
+        make_space("neo4j"),
+        graph_retrieval_config={"graph_route_k": 10, "graph_semantic_weight": 0.9},
+    )
+    _, _, retriever, _ = mock_execution(mocker, experiment)
+    candidate = {
+        **experiment.search_space.combinations[0],
+        "graph_route_k": 30,
+        "graph_semantic_weight": 0.7,
+    }
+
+    experiment.run_single_evaluation(candidate)
+
+    assert retriever.call_args.kwargs["search_kwargs"]["graph_route_k"] == 30
+    assert retriever.call_args.kwargs["search_kwargs"]["graph_semantic_weight"] == 0.7
 
 
 def test_deferred_publication_uses_stored_template(mocker):

@@ -55,6 +55,7 @@ from ai4rag.rag.vector_store.utils import (
     materialize_ca_cert,
     resolve_embedding_dimension,
 )
+from ai4rag.utils.constants import AI4RAGParamNames
 
 __all__ = ["Neo4jGraphRetrievalConfig", "Neo4jGraphStore", "Neo4jMemoryError"]
 
@@ -160,6 +161,8 @@ class Neo4jGraphRetrievalConfig:
     """Controls graph expansion during `Neo4jGraphStore` retrieval."""
 
     route_k: int | None = None
+    graph_route_k: int | None = None
+    graph_semantic_weight: float = 0.8
     include_entity_neighbors: bool = True
     entity_neighbor_limit: int = 5
     entity_pivot_limit: int = 3
@@ -167,14 +170,23 @@ class Neo4jGraphRetrievalConfig:
     relationship_neighbor_limit: int = 5
 
     def __post_init__(self) -> None:
-        if self.route_k is not None and (
-            not isinstance(self.route_k, int) or isinstance(self.route_k, bool) or self.route_k < 1
-        ):
-            raise ValueError(f"route_k must be a positive integer or None, got {self.route_k!r}.")
+        if self.route_k is not None and self.graph_route_k is not None:
+            raise ValueError("Specify either route_k or graph_route_k, not both.")
+        route_k = self.graph_route_k if self.graph_route_k is not None else self.route_k
+        if route_k is not None and (not isinstance(route_k, int) or isinstance(route_k, bool) or route_k < 1):
+            raise ValueError(f"graph_route_k must be a positive integer or None, got {route_k!r}.")
         if not isinstance(self.include_entity_neighbors, bool):
             raise TypeError("include_entity_neighbors must be a boolean.")
+        if (
+            not isinstance(self.graph_semantic_weight, (int, float))
+            or isinstance(self.graph_semantic_weight, bool)
+            or not 0 <= self.graph_semantic_weight <= 1
+        ):
+            raise ValueError(
+                f"graph_semantic_weight must be a number between 0 and 1, got {self.graph_semantic_weight!r}."
+            )
         for name, value in self.to_search_kwargs().items():
-            if name in {"route_k", "include_entity_neighbors"}:
+            if name in {"graph_route_k", "include_entity_neighbors", "graph_semantic_weight"}:
                 continue
             if not isinstance(value, int) or isinstance(value, bool) or value < 0:
                 raise ValueError(f"{name} must be a non-negative integer, got {value!r}.")
@@ -192,9 +204,15 @@ class Neo4jGraphRetrievalConfig:
         """Return keyword names accepted by :meth:`to_search_kwargs`."""
         return tuple(item.name for item in fields(cls))
 
-    def to_search_kwargs(self) -> dict[str, int | bool]:
+    def to_search_kwargs(self) -> dict[str, int | bool | float]:
         """Return the configuration in :meth:`Neo4jGraphStore.search` keyword form."""
-        return {name: value for name, value in asdict(self).items() if value is not None}
+        values = asdict(self)
+        values.pop("route_k")
+        values.pop(AI4RAGParamNames.GRAPH_ROUTE_K)
+        route_k = self.graph_route_k if self.graph_route_k is not None else self.route_k
+        if route_k is not None:
+            values[AI4RAGParamNames.GRAPH_ROUTE_K] = route_k
+        return values
 
 
 class Neo4jGraphStore(BaseVectorStore):
@@ -841,6 +859,11 @@ class Neo4jGraphStore(BaseVectorStore):
         **kwargs : Any
             Graph-mode parameters:
 
+            - ``graph_route_k`` (int, optional) — seed count for each retrieval
+              route; defaults to ``max(2 * k, 10)``.
+            - ``graph_semantic_weight`` (float, default 0.8) — weight given to
+              query similarity when ranking local-route candidates; the
+              remaining weight is given to graph support.
             - ``include_entity_neighbors`` (bool, default True) — expand via ``__Entity__``.
             - ``entity_neighbor_limit`` (int, default 5) — max entity-linked neighbors per seed.
             - ``entity_pivot_limit`` (int, default 3) — max entity pivots for relationship traversal.
@@ -871,7 +894,7 @@ class Neo4jGraphStore(BaseVectorStore):
         Both routes search the same query, so the query is embedded once and the
         resulting vector is shared instead of being recomputed per route.
         """
-        route_k = kwargs.get("route_k", max(k * 2, 10))
+        route_k = kwargs.get(AI4RAGParamNames.GRAPH_ROUTE_K, kwargs.get("route_k", max(k * 2, 10)))
         query_vector = self.embedding_model.embed_query(query)
         with ThreadPoolExecutor(max_workers=2) as executor:
             vector_future = executor.submit(self._search_vector_route, query_vector, route_k)
@@ -939,6 +962,7 @@ class Neo4jGraphStore(BaseVectorStore):
         )
         parameters = {
             "query_vector": query_vector,
+            "semantic_weight": kwargs.get(AI4RAGParamNames.GRAPH_SEMANTIC_WEIGHT, 0.8),
             "top_k": k,
             "effective_search_ratio": 1,
             "vector_index_name": _collection_vector_index_name(self._collection_name),
