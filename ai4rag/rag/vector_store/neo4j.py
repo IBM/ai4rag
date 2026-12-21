@@ -538,12 +538,12 @@ class Neo4jGraphStore(BaseVectorStore):
                     await _record_success()
                     try:
                         graph = self._parse_kg_extraction_response(response.content)
-                    except _KGResponseFormatError:
+                    except _KGResponseFormatError as exc:
                         logger.warning(
-                            "Invalid KG extraction response (collection=%s, chunk_id=%s):\n%s",
+                            "Invalid KG extraction response (collection=%s, chunk_id=%s, error=%s)",
                             self._collection_name,
                             chunk.chunk_id,
-                            response.content,
+                            type(exc).__name__,
                         )
                         raise
                     if graph is None:

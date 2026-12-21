@@ -1005,13 +1005,14 @@ class TestAddDocuments:
             kg_extraction_config={"partial_failure_policy": "degrade", "max_skipped_chunks": 1},
         )
         request_sizes: list[int] = []
+        secret = "sensitive document content"
 
         async def run_pipeline(_, prompt, _completion_limit):
             payload = json.loads(prompt.rsplit("Input chunks:\n", maxsplit=1)[1])
             malformed_request = not request_sizes
             request_sizes.append(len(payload))
             if malformed_request:
-                return SimpleNamespace(content='{"chunks":')
+                return SimpleNamespace(content=f'{{"chunks": "{secret}')
             return SimpleNamespace(
                 content=json.dumps({"chunks": [{"chunk_id": payload[0]["chunk_id"], "nodes": [], "relationships": []}]})
             )
@@ -1021,16 +1022,19 @@ class TestAddDocuments:
 
         assert request_sizes == [1, 1]
         assert any(
-            "Invalid KG extraction response (collection=ai4rag_col, chunk_id=" in msg and '{"chunks":' in msg
+            "Invalid KG extraction response (collection=ai4rag_col, chunk_id=" in msg
+            and "error=_KGResponseFormatError" in msg
             for msg in caplog.messages
         )
+        assert secret not in caplog.text
 
-    def test_kg_pipeline_logs_malformed_response_before_raising(
+    def test_kg_pipeline_logs_error_category_without_response_before_raising(
         self, mock_driver_cls, mock_embedding, neo4j_config, caplog
     ):
         store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
         chunk = self._make_chunks(1)[0]
-        malformed = '{"chunks": [{"chunk_id": "c0"'
+        secret = "sensitive document content"
+        malformed = f'{{"chunks": "{secret}'
 
         async def run_pipeline(_, _prompt, _completion_limit):
             return SimpleNamespace(content=malformed)
@@ -1041,9 +1045,11 @@ class TestAddDocuments:
         ):
             store._run_kg_pipeline([chunk], MagicMock(), perform_entity_resolution=False)
 
-        assert f"Invalid KG extraction response (collection=ai4rag_col, chunk_id={chunk.chunk_id}):\n{malformed}" in (
-            caplog.messages
-        )
+        assert (
+            f"Invalid KG extraction response (collection=ai4rag_col, chunk_id={chunk.chunk_id}, "
+            "error=_KGResponseFormatError)"
+        ) in caplog.messages
+        assert secret not in caplog.text
 
     @pytest.mark.parametrize(
         "content",
