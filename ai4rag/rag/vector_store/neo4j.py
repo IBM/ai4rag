@@ -89,18 +89,6 @@ def _suppress_neo4j_graphrag_info_logs() -> Iterator[None]:
 _CUSTOM_CA_URI_SCHEMES = {"neo4j+s": "neo4j", "bolt+s": "bolt"}
 
 
-def _kg_prompt_chunk_id(index: int) -> str:
-    """Return the short chunk id the prompt sends for the chunk at *index*.
-
-    Extraction sends one chunk per request. Asking the model to copy a
-    64-character SHA-256 id makes an occasional transcription error enough to
-    discard an otherwise good extraction, so the prompt carries a two-character
-    alias; because there is only one chunk in the request, the parser attributes
-    the returned entry to it without comparing ids.
-    """
-    return f"c{index}"
-
-
 class _KGResponseFormatError(ValueError):
     """An LLM response could not be decoded as the requested KG extraction schema."""
 
@@ -539,7 +527,7 @@ class Neo4jGraphStore(BaseVectorStore):
                     if rate_limit_breaker.is_set():
                         raise _abort_error()
                     return await llm.ainvoke_with_completion_limit(
-                        self._build_kg_extraction_prompt([chunk]), self._kg_extraction_config["max_completion_tokens"]
+                        self._build_kg_extraction_prompt(chunk), self._kg_extraction_config["max_completion_tokens"]
                     )
 
             async def _process_chunk(chunk: AI4RAGChunk) -> None:
@@ -691,7 +679,7 @@ class Neo4jGraphStore(BaseVectorStore):
 
         return graphs
 
-    def _build_kg_extraction_prompt(self, chunks: list[AI4RAGChunk]) -> str:
+    def _build_kg_extraction_prompt(self, chunk: AI4RAGChunk) -> str:
         """Build the strict, provenance-preserving extraction request."""
         node_labels: tuple[str, ...] = ()
         relationship_types: tuple[str, ...] = ()
@@ -705,7 +693,7 @@ class Neo4jGraphStore(BaseVectorStore):
             schema = "Choose concise node labels and relationship types supported by the text."
             max_entities = self._kg_extraction_config["max_entities_per_chunk"]
             max_relationships = self._kg_extraction_config["max_relationships_per_chunk"]
-        payload = [{"chunk_id": _kg_prompt_chunk_id(index), "text": chunk.text} for index, chunk in enumerate(chunks)]
+        payload = [{"chunk_id": "c0", "text": chunk.text}]
         # Keep examples inside the configured taxonomy.
         if node_labels:
             ordered_labels = [label for label in ("Person", "Product") if label in node_labels]
@@ -726,6 +714,7 @@ class Neo4jGraphStore(BaseVectorStore):
             + '"end_node_id":"local ID","type":"RELATIONSHIP"}]}]}\n'
             + "Return exactly one entry per input chunk_id: copy each id verbatim, never invent or repeat one, "
             + "and use empty nodes/relationships arrays for chunks without entities.\n"
+            + "Do not split the input into multiple chunk entries, even if it contains several documents.\n"
             + "Examples (format only; do not copy their facts or IDs):\n"
             + 'Input: [{"chunk_id":"example-relationship","text":"Ada created Atlas."}]\n'
             + 'Output: {"chunks":[{"chunk_id":"example-relationship","nodes":['
@@ -767,6 +756,8 @@ class Neo4jGraphStore(BaseVectorStore):
 
         if not entries:
             return None
+        if len(entries) != 1:
+            raise _KGResponseFormatError("KG extraction response must contain at most one chunk entry.")
         entry = entries[0]
         if not isinstance(entry, dict):
             raise _KGResponseFormatError("KG extraction chunk entry must be an object.")

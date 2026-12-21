@@ -106,12 +106,15 @@ Callers can override `chunking_methods`, `chunk_sizes`, and `chunk_overlaps` whe
 For experiments, pass extraction settings in `graph_rag_config={"extraction": {...}}`.
 For direct `Neo4jGraphStore` use, pass the same settings as `kg_extraction_config={...}`.
 The descriptions below use `kg_extraction_config` as shorthand for this extraction mapping.
-The experiment's former `kg_extraction_config` argument remains available as a deprecated alias;
-do not pass both arguments. `graph_rag_config` is supported only with the Neo4j provider.
+The experiment's former `kg_extraction_config` and `graph_retrieval_config` arguments remain available as
+deprecated aliases. They may be used together, but not with `graph_rag_config`, which is supported only
+with the Neo4j provider. Other providers continue to ignore the legacy graph settings.
 
 `add_documents()` runs per-chunk KG extraction on non-empty chunk text when a foundation model was supplied at store construction or as `model=` to `add_documents()`.
-Each request sends one canonical chunk. The request uses a short chunk alias (`c0`),
-and ai4rag associates the first returned entry with the original chunk ID. The
+Each request sends one canonical chunk using the short alias `c0`. The schema
+permits at most one returned chunk entry, and the parser enforces this limit even
+in JSON object mode. The entry is associated with the requested chunk regardless
+of its returned ID. The
 parser can recover a valid JSON object from a response wrapped in a fence or
 preamble. A valid `{"chunks": []}` response or an entry with empty `nodes` and
 `relationships` lists represents a chunk with no entities. Invalid JSON and
@@ -310,7 +313,7 @@ graph_rag_config = {
 ```
 
 Pass this mapping to `AI4RAGExperiment`. Retrieval settings are resolved when the experiment is created.
-Move settings from the former `graph_retrieval_config` argument into this `retrieval` mapping.
+Move settings from the deprecated `graph_retrieval_config` argument into this `retrieval` mapping.
 Experiments optimize `route_k`, `graph_semantic_weight`, and `entity_pivot_limit` through the search
 space. Supplying one of them in `retrieval` fixes its default search dimension; an explicitly provided
 search-space parameter takes precedence. A

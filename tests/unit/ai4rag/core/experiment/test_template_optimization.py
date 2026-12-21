@@ -4,6 +4,7 @@
 # -----------------------------------------------------------------------------
 """Candidate templates retain their identity throughout experiment execution."""
 
+from types import MappingProxyType
 from unittest.mock import MagicMock
 
 import httpx
@@ -199,12 +200,46 @@ def test_graph_execution_persists_effective_settings(mocker):
     [
         None,
         {"route_k": 4, "entity_pivot_limit": 0},
+        MappingProxyType({"route_k": 4, "entity_pivot_limit": 0}),
         Neo4jGraphRetrievalConfig(route_k=4, entity_pivot_limit=0),
     ],
 )
-def test_experiment_rejects_graph_retrieval_config(config):
-    with pytest.raises(TypeError, match="graph_retrieval_config is not supported"):
-        make_experiment(make_space("neo4j"), graph_retrieval_config=config)
+def test_legacy_retrieval_config_is_deprecated(config):
+    with pytest.warns(DeprecationWarning, match="graph_retrieval_config"):
+        experiment = make_experiment(make_space("neo4j"), graph_retrieval_config=config)
+    if config is not None:
+        assert experiment._graph_retrieval_config.route_k == 4
+        assert experiment.search_space["entity_pivot_limit"].values == (0,)
+
+
+@pytest.mark.parametrize("provider", ["neo4j", "milvus_lite"])
+def test_pipeline_legacy_graph_arguments_are_accepted(provider, mocker):
+    extraction = {"mode": "constrained"}
+    retrieval = {"entity_pivot_limit": 3, "entity_relationship_hops": 2}
+    with pytest.warns(DeprecationWarning) as warnings:
+        experiment = make_experiment(
+            make_space(provider), kg_extraction_config=extraction, graph_retrieval_config=retrieval
+        )
+    assert len(warnings) == 2
+    if provider == "neo4j":
+        _, store_factory, retriever, _ = mock_execution(mocker, experiment)
+        experiment.run_single_evaluation(experiment.search_space.combinations[0])
+        assert store_factory.call_args.kwargs["kg_extraction_config"] == extraction
+        assert retriever.call_args.kwargs["search_kwargs"]["entity_pivot_limit"] == 3
+        assert retriever.call_args.kwargs["search_kwargs"]["entity_relationship_hops"] == 2
+    else:
+        assert experiment._graph_retrieval_config is None
+
+
+def test_legacy_retrieval_none_is_accepted_for_other_backends():
+    with pytest.warns(DeprecationWarning, match="graph_retrieval_config"):
+        experiment = make_experiment(make_space(), graph_retrieval_config=None)
+    assert experiment.graph_rag_config == {}
+
+
+def test_graph_rag_config_conflicts_with_legacy_retrieval_config():
+    with pytest.raises(TypeError, match="not both"):
+        make_experiment(make_space("neo4j"), graph_rag_config={}, graph_retrieval_config={})
 
 
 def test_graph_rag_extraction_config_reaches_index_and_pattern(mocker):

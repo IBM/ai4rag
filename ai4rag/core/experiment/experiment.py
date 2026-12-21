@@ -140,6 +140,12 @@ class AI4RAGExperiment:
         dimensions take precedence over matching retrieval settings. Omitted
         settings use the defaults of ``Neo4jGraphStore``.
 
+    kg_extraction_config, graph_retrieval_config : dict | None, default=None
+        Deprecated aliases for the ``extraction`` and ``retrieval`` sections of
+        ``graph_rag_config``. The retrieval alias also accepts a
+        ``Neo4jGraphRetrievalConfig`` instance. Do not combine these aliases with
+        ``graph_rag_config``.
+
     Attributes
     ----------
     benchmark_data : BenchmarkData

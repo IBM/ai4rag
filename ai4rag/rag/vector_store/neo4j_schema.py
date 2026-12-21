@@ -205,10 +205,11 @@ def _kg_extraction_arguments_schema(
         "properties": {
             "chunks": {
                 "type": "array",
+                "maxItems": 1,
                 "items": {
                     "type": "object",
                     "properties": {
-                        "chunk_id": {"type": "string"},
+                        "chunk_id": {"type": "string", "maxLength": KG_MAX_ID_CHARS},
                         "nodes": nodes_schema,
                         "relationships": relationships_schema,
                     },
@@ -238,8 +239,8 @@ def kg_extraction_json_schema_response_format(config: Mapping[str, Any] | None =
     the configured taxonomy, so a structured-output-capable endpoint rejects
     off-list values instead of inventing labels that would fragment entity
     identity. Free mode leaves both unconstrained. Both modes bound the
-    ``nodes``/``relationships`` arrays so guided decoding cannot spend the whole
-    completion budget on one dense chunk and truncate the JSON.
+    ``chunks``, ``nodes`` and ``relationships`` arrays so guided decoding cannot
+    spend the whole completion budget on one dense chunk and truncate the JSON.
     """
     node_labels: Sequence[str] | None = None
     relationship_types: Sequence[str] | None = None
