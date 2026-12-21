@@ -99,6 +99,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.25.5](https://github.com/IBM/ai4rag/releases/tag/v0.25.5)
+
+### Fixed
+
+- **RAG optimization component** — GAM excludes invalid evaluation scores from warm-start coverage, surrogate training, and final result selection. It skips iterations when a numerical error prevents the surrogate model from fitting.
+
+---
+
 ## [0.25.4](https://github.com/IBM/ai4rag/releases/tag/v0.25.4)
 
 ### Changed
