@@ -56,7 +56,7 @@ package mirrors when upgrading.
     pip install "ai4rag[text-extraction] @ git+https://github.com/IBM/ai4rag.git@main"
     ```
 
-    For CUDA extraction, use `ai4rag[text-extraction-cuda]` instead. Select
+    For CUDA extraction, use `ai4rag[text-extraction-gpu]` instead. Select
     compatible CUDA-enabled PyTorch and ONNX Runtime GPU wheels for the platform;
     do not install the CPU and CUDA extraction extras in the same environment.
 
@@ -117,7 +117,7 @@ uv sync --extra docs        # documentation tools only
 | Extra | Dependencies | Purpose |
 |-------|-------------|---------|
 | `text-extraction` | `docling-slim~=2.145.0` conversion/audio extras, `huggingface-hub>=0.30,<2`, `rapidocr~=3.9.2`, `onnxruntime~=1.32.0` | OCR and audio ingestion |
-| `text-extraction-cuda` | Same conversion dependencies with `onnxruntime-gpu~=1.32.0` | CUDA OCR and document extraction |
+| `text-extraction-gpu` | Same conversion dependencies with `onnxruntime-gpu~=1.32.0` | CUDA OCR and document extraction |
 | `test` | `pytest`, `pytest-cov`, `pytest-mock` | Testing tools |
 | `code_check` | `black`, `pylint`, `isort` | Code quality tools |
 | `docs` | `mkdocs`, `mkdocs-material` | Documentation tools |

@@ -15,7 +15,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 @pytest.mark.parametrize(
     ("extra", "runtime", "other_runtime"),
-    [("text-extraction", "onnxruntime", "onnxruntime-gpu"), ("text-extraction-cuda", "onnxruntime-gpu", "onnxruntime")],
+    [("text-extraction", "onnxruntime", "onnxruntime-gpu"), ("text-extraction-gpu", "onnxruntime-gpu", "onnxruntime")],
 )
 def test_extraction_extra_selects_onnx_runtime(extra, runtime, other_runtime):
     """Both extras retain core dependencies and select their respective ONNX runtime."""

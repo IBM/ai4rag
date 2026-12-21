@@ -103,12 +103,7 @@ text-extraction = [
     { name = "onnxruntime" },
     { name = "rapidocr" },
 ]
-text-extraction-common = [
-    { name = "docling-slim", extra = ["format-audio", "format-opendocument", "standard"] },
-    { name = "huggingface-hub" },
-    { name = "rapidocr" },
-]
-text-extraction-cuda = [
+text-extraction-gpu = [
     { name = "docling-slim", extra = ["format-audio", "format-opendocument", "standard"] },
     { name = "huggingface-hub" },
     { name = "onnxruntime-gpu" },
@@ -121,8 +116,6 @@ requires-dist = [
     { name = "ai4rag", extras = ["docs"], marker = "extra == 'dev'" },
     { name = "ai4rag", extras = ["test"], marker = "extra == 'dev'" },
     { name = "ai4rag", extras = ["text-extraction"], marker = "extra == 'test'" },
-    { name = "ai4rag", extras = ["text-extraction-common"], marker = "extra == 'text-extraction'" },
-    { name = "ai4rag", extras = ["text-extraction-common"], marker = "extra == 'text-extraction-cuda'" },
     { name = "asyncpg", specifier = ">=0.29" },
     { name = "beautifulsoup4", marker = "extra == 'dev'" },
     { name = "black", marker = "extra == 'code-check'" },
@@ -130,9 +123,11 @@ requires-dist = [
     { name = "boto3", specifier = ">=1.28" },
     { name = "certifi" },
     { name = "docling-slim", extras = ["feat-chunking"], specifier = "~=2.145.0" },
-    { name = "docling-slim", extras = ["format-audio", "format-opendocument", "standard"], marker = "extra == 'text-extraction-common'", specifier = "~=2.145.0" },
+    { name = "docling-slim", extras = ["format-audio", "format-opendocument", "standard"], marker = "extra == 'text-extraction'", specifier = "~=2.145.0" },
+    { name = "docling-slim", extras = ["format-audio", "format-opendocument", "standard"], marker = "extra == 'text-extraction-gpu'", specifier = "~=2.145.0" },
     { name = "dotenv", marker = "extra == 'dev'" },
-    { name = "huggingface-hub", marker = "extra == 'text-extraction-common'", specifier = ">=0.30,<2" },
+    { name = "huggingface-hub", marker = "extra == 'text-extraction'", specifier = ">=0.30,<2" },
+    { name = "huggingface-hub", marker = "extra == 'text-extraction-gpu'", specifier = ">=0.30,<2" },
     { name = "ipykernel", marker = "extra == 'dev'" },
     { name = "isort", marker = "extra == 'code-check'" },
     { name = "langchain", specifier = ">=1.4,<2" },
@@ -149,7 +144,7 @@ requires-dist = [
     { name = "neo4j-graphrag", specifier = ">=1.0,<2" },
     { name = "nest-asyncio", specifier = "~=1.6.0" },
     { name = "onnxruntime", marker = "extra == 'text-extraction'", specifier = "~=1.32.0" },
-    { name = "onnxruntime-gpu", marker = "extra == 'text-extraction-cuda'", specifier = "~=1.32.0" },
+    { name = "onnxruntime-gpu", marker = "extra == 'text-extraction-gpu'", specifier = "~=1.32.0" },
     { name = "openai", specifier = "~=2.53.0" },
     { name = "pandas", specifier = "==2.2.*" },
     { name = "pgvector", specifier = "~=0.5.0" },
@@ -162,11 +157,12 @@ requires-dist = [
     { name = "pytest-cov", marker = "extra == 'test'" },
     { name = "pytest-mock", marker = "extra == 'test'" },
     { name = "ragas", specifier = ">=0.3,<0.5" },
-    { name = "rapidocr", marker = "extra == 'text-extraction-common'", specifier = "~=3.9.2" },
+    { name = "rapidocr", marker = "extra == 'text-extraction'", specifier = "~=3.9.2" },
+    { name = "rapidocr", marker = "extra == 'text-extraction-gpu'", specifier = "~=3.9.2" },
     { name = "scikit-learn", specifier = "==1.8.*" },
     { name = "unitxt", specifier = "~=1.26.1" },
 ]
-provides-extras = ["dev", "test", "code-check", "text-extraction-common", "text-extraction", "text-extraction-cuda", "docs"]
+provides-extras = ["dev", "test", "code-check", "text-extraction", "text-extraction-gpu", "docs"]
 
 [[package]]
 name = "aiohappyeyeballs"
