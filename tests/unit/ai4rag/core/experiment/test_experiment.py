@@ -129,9 +129,6 @@ class TestEvaluatorType:
 
 
 class TestRAGTemplateSelection:
-    def test_vector_backend_does_not_initialize_graph_retrieval_configuration(self):
-        assert _build_experiment().graph_retrieval_config is None
-
     def test_template_selection_is_not_an_experiment_attribute(self):
         assert not hasattr(_build_experiment(), "rag_template")
 
@@ -157,7 +154,7 @@ class TestGraphCollectionReuse:
         embedding_model = MagicMock()
         embedding_model.model_id = "embedding"
         embedding_model.params = {"embedding_dimension": 384}
-        experiment.kg_extraction_config = {
+        experiment.graph_rag_config["extraction"] = {
             "mode": "free",
             "max_entities_per_chunk": 3,
             "max_relationships_per_chunk": 4,
@@ -220,7 +217,7 @@ class TestGraphCollectionReuse:
         embedding_model = MagicMock()
         embedding_model.model_id = "embedding"
         embedding_model.params = {"embedding_dimension": 384}
-        experiment.kg_extraction_config = {
+        experiment.graph_rag_config["extraction"] = {
             "mode": "constrained",
             "max_completion_tokens": 2048,
             "max_concurrent": 8,
@@ -274,7 +271,7 @@ class TestGraphCollectionReuse:
         def capture(kg_extraction_config):
             experiment = _build_experiment()
             experiment.vector_store_config = MagicMock(provider="neo4j")
-            experiment.kg_extraction_config = kg_extraction_config
+            experiment.graph_rag_config["extraction"] = kg_extraction_config
             foundation_model = MagicMock()
             foundation_model.model_id = "kg-extractor"
             foundation_model.params.temperature = 0.2
@@ -326,7 +323,7 @@ class TestGraphCollectionReuse:
         """A chunk-only Neo4j collection must never satisfy a graph candidate's lookup."""
         experiment = _build_experiment()
         experiment.vector_store_config = MagicMock(provider="neo4j")
-        experiment.kg_extraction_config = {"mode": "constrained"}
+        experiment.graph_rag_config["extraction"] = {"mode": "constrained"}
         foundation_model = MagicMock()
         foundation_model.model_id = "kg-extractor"
         foundation_model.params.temperature = 0.2

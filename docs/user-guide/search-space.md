@@ -366,10 +366,18 @@ graph indexing, and drops the hybrid ranker parameters entirely:
 | `window_size` | `(0,)` | Categorical |
 | `number_of_chunks` | `(3, 5, 10)` | Categorical |
 | `search_mode` | `("graph",)` | Categorical |
+| `route_k` | `(10, 20)` | Categorical |
+| `graph_semantic_weight` | `(0.5, 0.7, 0.8)` | Categorical |
+| `entity_pivot_limit` | `(3, 5)` | Categorical |
 
-`ranker_strategy`, `ranker_k`, and `ranker_alpha` are not part of the default set for Neo4j — graph
-retrieval is tuned instead through `Neo4jGraphRetrievalConfig`, passed to `AI4RAGExperiment` as
-`graph_retrieval_config`. See [Neo4j Indexing and Graph Search](../architecture/neo4j-indexing-and-search.md).
+`ranker_strategy`, `ranker_k`, and `ranker_alpha` are not part of the default set for Neo4j.
+Graph route sizes must be at least `number_of_chunks`; incompatible combinations are excluded.
+When custom chunk counts exceed the default route sizes, the default route dimension expands to cover them.
+
+Experiments accept other retrieval settings under `graph_rag_config["retrieval"]`.
+Settings supplied there also fix matching default search dimensions; an explicitly supplied
+search-space parameter takes precedence. See
+[Neo4j Indexing and Graph Search](../architecture/neo4j-indexing-and-search.md).
 
 ---
 

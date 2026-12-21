@@ -538,8 +538,7 @@ def _normalise_kg_response(content: str) -> str:
     OpenAI-compatible proxies still wrap that object in a code fence or a short
     preamble when ``json_object`` mode is emulated. Strip those wrappers and
     return the canonical object. Anything that is not the ``chunks`` contract
-    is returned unchanged so the caller applies its normal error policy, and
-    model output is never logged because it contains source content.
+    is returned unchanged so the caller applies its normal error policy.
     """
     stripped = content.strip()
     recovered_embedded_object = False
@@ -851,7 +850,7 @@ def _validate_neo4j_search_params(
     # pylint: enable=duplicate-code
 
     graph_hops = kwargs.get("graph_hops", 0)
-    graph_route_k = kwargs.get("graph_route_k")
+    route_k = kwargs.get("route_k")
     graph_semantic_weight = kwargs.get("graph_semantic_weight", 0.8)
     entity_neighbor_limit = kwargs.get("entity_neighbor_limit", 5)
     entity_pivot_limit = kwargs.get("entity_pivot_limit", 3)
@@ -864,10 +863,8 @@ def _validate_neo4j_search_params(
         )
     if not isinstance(entity_neighbor_limit, int) or entity_neighbor_limit < 0:
         raise ValueError(f"entity_neighbor_limit must be a non-negative integer, got {entity_neighbor_limit!r}.")
-    if graph_route_k is not None and (
-        not isinstance(graph_route_k, int) or isinstance(graph_route_k, bool) or graph_route_k < 1
-    ):
-        raise ValueError(f"graph_route_k must be a positive integer or omitted, got {graph_route_k!r}.")
+    if route_k is not None and (not isinstance(route_k, int) or isinstance(route_k, bool) or route_k < 1):
+        raise ValueError(f"route_k must be a positive integer or omitted, got {route_k!r}.")
     if not isinstance(graph_semantic_weight, (int, float)) or isinstance(graph_semantic_weight, bool):
         raise ValueError(f"graph_semantic_weight must be a number, got {graph_semantic_weight!r}.")
     if not 0 <= graph_semantic_weight <= 1:

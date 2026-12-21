@@ -21,6 +21,7 @@ from openai import APIConnectionError, OpenAI
 
 from ai4rag.rag.chunking.chunk import AI4RAGChunk
 from ai4rag.rag.foundation_models.openai_model import OpenAIFoundationModel
+from ai4rag.rag.retrieval.retriever import Retriever
 from ai4rag.rag.vector_store.config import Neo4jConfig
 from ai4rag.rag.vector_store.neo4j import (
     Neo4jGraphStore,
@@ -989,7 +990,9 @@ class TestAddDocuments:
         assert completion_limits == [2048, 2048]
         assert not store.is_kg_extraction_degraded
 
-    def test_kg_pipeline_skips_a_chunk_with_a_malformed_response(self, mock_driver_cls, mock_embedding, neo4j_config):
+    def test_kg_pipeline_skips_a_chunk_with_a_malformed_response(
+        self, mock_driver_cls, mock_embedding, neo4j_config, caplog
+    ):
         """Malformed output is not retried; the affected chunk is skipped alone."""
         store = Neo4jGraphStore(
             mock_embedding,
@@ -1013,6 +1016,30 @@ class TestAddDocuments:
             store._run_kg_pipeline(self._make_chunks(2), MagicMock(), perform_entity_resolution=False)
 
         assert request_sizes == [1, 1]
+        assert any(
+            "Invalid KG extraction response (collection=ai4rag_col, chunk_id=" in msg and '{"chunks":' in msg
+            for msg in caplog.messages
+        )
+
+    def test_kg_pipeline_logs_malformed_response_before_raising(
+        self, mock_driver_cls, mock_embedding, neo4j_config, caplog
+    ):
+        store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
+        chunk = self._make_chunks(1)[0]
+        malformed = '{"chunks": [{"chunk_id": "c0"'
+
+        async def run_pipeline(_, _prompt, _completion_limit):
+            return SimpleNamespace(content=malformed)
+
+        with (
+            patch.object(_LLMAdapter, "ainvoke_with_completion_limit", run_pipeline),
+            pytest.raises(ValueError, match="not valid JSON"),
+        ):
+            store._run_kg_pipeline([chunk], MagicMock(), perform_entity_resolution=False)
+
+        assert f"Invalid KG extraction response (collection=ai4rag_col, chunk_id={chunk.chunk_id}):\n{malformed}" in (
+            caplog.messages
+        )
 
     @pytest.mark.parametrize(
         "content",
@@ -1625,6 +1652,39 @@ def _make_retriever_item(text, score=0.9, meta=None):
 
 @patch("ai4rag.rag.vector_store.neo4j.neo4j.GraphDatabase.driver")
 class TestSearchGraph:
+    def test_retriever_passes_graph_settings_to_both_routes(self, mock_driver_cls, mock_embedding, neo4j_config):
+        store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
+        retriever = Retriever(
+            store,
+            number_of_chunks=5,
+            search_mode="graph",
+            search_kwargs={"route_k": 12, "graph_semantic_weight": 0.7, "entity_pivot_limit": 0},
+        )
+        record = {"text": "graph evidence", "metadata": None, "score": 0.8}
+        with (
+            patch.object(store, "_search_vector_route", return_value=[]) as vector_route,
+            patch.object(store, "_execute_graph_query", return_value=[record]) as graph_query,
+        ):
+            results = retriever.retrieve("q")
+
+        assert [chunk.text for chunk in results] == ["graph evidence"]
+        assert vector_route.call_args.args[1] == 12
+        query, parameters = graph_query.call_args.args
+        assert parameters["top_k"] == 12
+        assert parameters["semantic_weight"] == 0.7
+        assert "[] AS rel_hits" in query
+
+    def test_none_route_count_uses_dynamic_default(self, mock_driver_cls, mock_embedding, neo4j_config):
+        store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
+        with (
+            patch.object(store, "_search_vector_route", return_value=[]) as vector_route,
+            patch.object(store, "_execute_graph_query", return_value=[]) as graph_query,
+        ):
+            store.search("q", k=8, route_k=None)
+
+        assert vector_route.call_args.args[1] == 16
+        assert graph_query.call_args.args[1]["top_k"] == 16
+
     def test_waits_for_vector_index_once_across_concurrent_searches(
         self, mock_driver_cls, mock_embedding, neo4j_config
     ):
@@ -2134,6 +2194,11 @@ class TestValidateNeo4jSearchParams:
 
     def test_graph_mode_valid_with_zero_hops(self):
         _validate_neo4j_search_params("graph", graph_hops=0)
+
+    @pytest.mark.parametrize("value", [0, -1, True, 2.5, "2"])
+    def test_invalid_route_k_raises(self, value):
+        with pytest.raises(ValueError, match="route_k"):
+            _validate_neo4j_search_params("graph", route_k=value)
 
     def test_graph_hops_nonzero_raises(self):
         with pytest.raises(ValueError, match="graph_hops"):

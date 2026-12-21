@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # -----------------------------------------------------------------------------
 import time
-from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass, replace
 from typing import Any, Sequence
 
@@ -19,6 +18,7 @@ from ai4rag.core.experiment.exception_handler import (
     IndexingError,
     VectorStoreInitializationError,
 )
+from ai4rag.core.experiment.graph_config import _resolve_graph_rag_config
 from ai4rag.core.experiment.pattern_payload import build_pattern_payload
 from ai4rag.core.experiment.results import EvaluationResult, ExperimentResults
 from ai4rag.core.experiment.utils import (
@@ -133,10 +133,12 @@ class AI4RAGExperiment:
     inference_max_threads : int, default=10
         Defines the number of threads to use during generation model inference.
 
-    kg_extraction_config : dict[str, Any] | None, default=None
-        Neo4j knowledge-graph extraction settings, including taxonomy, response
-        format, concurrency, and retry and failure policies. With ``None``,
-        extraction uses the defaults of ``Neo4jGraphStore``.
+    graph_rag_config : dict[str, Any] | None, default=None
+        Neo4j graph RAG settings. The optional ``extraction`` mapping configures
+        taxonomy, response format, concurrency, retries, and failure policies;
+        ``retrieval`` configures graph-search settings. Explicit search-space
+        dimensions take precedence over matching retrieval settings. Omitted
+        settings use the defaults of ``Neo4jGraphStore``.
 
     Attributes
     ----------
@@ -157,6 +159,7 @@ class AI4RAGExperiment:
         event_handler: BaseEventHandler,
         vector_store_config: BaseVectorStoreConfig,
         optimization_metric: RAGMetric = Metrics.OVERALL_SCORE,
+        graph_rag_config: dict[str, Any] | None = None,
         **kwargs,
     ):
         self.documents = documents
@@ -179,18 +182,9 @@ class AI4RAGExperiment:
         )
         self.known_observations: list[dict] | None = kwargs.pop("known_observations", None)
         self.inference_max_threads: int = kwargs.pop("inference_max_threads", 10)
-        self.kg_extraction_config: dict[str, Any] | None = kwargs.pop("kg_extraction_config", None)
-        graph_retrieval_config = kwargs.pop("graph_retrieval_config", None)
-        if graph_retrieval_config is None:
-            self.graph_retrieval_config: Neo4jGraphRetrievalConfig | None = (
-                Neo4jGraphRetrievalConfig() if self.vector_store_config.provider == "neo4j" else None
-            )
-        elif isinstance(graph_retrieval_config, Neo4jGraphRetrievalConfig):
-            self.graph_retrieval_config = graph_retrieval_config
-        elif isinstance(graph_retrieval_config, Mapping):
-            self.graph_retrieval_config = Neo4jGraphRetrievalConfig.from_mapping(graph_retrieval_config)
-        else:
-            raise TypeError("graph_retrieval_config must be a mapping or Neo4jGraphRetrievalConfig.")
+        self.graph_rag_config, self._graph_retrieval_config, self.search_space = _resolve_graph_rag_config(
+            graph_rag_config, kwargs, self.vector_store_config.provider, self.search_space
+        )
         self.results: ExperimentResults = ExperimentResults()
         self._exception_handler = ExperimentExceptionHandler(self.event_handler)
         self._optimization_phase: str | None = None
@@ -442,12 +436,16 @@ class AI4RAGExperiment:
         retrieval_params = get_retrieval_params(rag_params)
         graph_search_kwargs: dict[str, int | bool | float] | None = None
         if retrieval_params[AI4RAGParamNames.SEARCH_MODE] == "graph":
-            base_graph_config = self.graph_retrieval_config or Neo4jGraphRetrievalConfig()
             candidate_overrides = {
                 key: retrieval_params[key]
-                for key in Neo4jGraphRetrievalConfig.keys()
+                for key in (
+                    AI4RAGParamNames.ROUTE_K,
+                    AI4RAGParamNames.GRAPH_SEMANTIC_WEIGHT,
+                    AI4RAGParamNames.ENTITY_PIVOT_LIMIT,
+                )
                 if key in retrieval_params and retrieval_params[key] is not None
             }
+            base_graph_config = self._graph_retrieval_config or Neo4jGraphRetrievalConfig()
             graph_search_kwargs = Neo4jGraphRetrievalConfig.from_mapping(
                 {**base_graph_config.to_search_kwargs(), **candidate_overrides}
             ).to_search_kwargs()
@@ -470,7 +468,7 @@ class AI4RAGExperiment:
 
         # Graph contents are part of a Neo4j collection's identity.
         if self.vector_store_config.provider == "neo4j" and search_mode == "graph":
-            extraction_config = _validate_kg_extraction_config(self.kg_extraction_config)
+            extraction_config = _validate_kg_extraction_config(self.graph_rag_config.get("extraction"))
             indexing_params["knowledge_graph"] = {
                 "model_id": foundation_model.model_id,
                 "model_params": {
@@ -502,9 +500,6 @@ class AI4RAGExperiment:
                 "language": foundation_model.language.to_dict(),
             },
         }
-        if search_mode == "graph" and graph_search_kwargs:
-            rag_params["retrieval"].update(graph_search_kwargs)
-
         logger.info("Using retrieval and generation params: %s", rag_params)
 
         result_score = self.results.evaluation_explored_or_cached(
@@ -548,7 +543,7 @@ class AI4RAGExperiment:
                 collection_name=collection_name,
                 config=vector_store_config,
                 foundation_model=foundation_model if search_mode == "graph" else None,
-                kg_extraction_config=self.kg_extraction_config if search_mode == "graph" else None,
+                kg_extraction_config=self.graph_rag_config.get("extraction") if search_mode == "graph" else None,
             )
         except Exception as exc:
             raise VectorStoreInitializationError(

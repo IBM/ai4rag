@@ -46,12 +46,14 @@ class RAGParamsType(TypedDict):
     number_of_chunks: int
     retrieval_method: Literal["simple", "window"]
     search_mode: Literal["vector", "hybrid", "graph"]
-    graph_route_k: NotRequired[int]
-    graph_semantic_weight: NotRequired[float]
-    entity_pivot_limit: NotRequired[int]
+    # Hybrid ranker parameters apply to Milvus (including Milvus Lite) and PGVector.
     ranker_strategy: str
     ranker_k: int
     ranker_alpha: int | float
+    # These graph retrieval parameters are used only with the Neo4j vector store provider.
+    route_k: NotRequired[int]
+    graph_semantic_weight: NotRequired[float]
+    entity_pivot_limit: NotRequired[int]
 
 
 class RAGChunkingParamsType(TypedDict):
@@ -73,7 +75,7 @@ class RAGRetrievalParamsType(TypedDict):
     ranker_k: int | None
     ranker_alpha: int | float | None
     # These graph retrieval parameters are used only with the Neo4j vector store provider.
-    graph_route_k: NotRequired[int]
+    route_k: NotRequired[int]
     graph_semantic_weight: NotRequired[float]
     entity_pivot_limit: NotRequired[int]
 
@@ -233,7 +235,7 @@ def get_retrieval_params(rag_params: RAGParamsType) -> RAGRetrievalParamsType:
     rag_params : RAGParamsType
         Candidate settings containing ``retrieval_method``, ``window_size``,
         ``number_of_chunks``, and ``search_mode``. Neo4j candidates may also
-        provide ``graph_route_k``, ``graph_semantic_weight``, and
+        provide ``route_k``, ``graph_semantic_weight``, and
         ``entity_pivot_limit``.
 
     Returns
@@ -252,7 +254,7 @@ def get_retrieval_params(rag_params: RAGParamsType) -> RAGRetrievalParamsType:
         AI4RAGParamNames.NUMBER_OF_CHUNKS: rag_params.get(AI4RAGParamNames.NUMBER_OF_CHUNKS),
         AI4RAGParamNames.SEARCH_MODE: rag_params.get(AI4RAGParamNames.SEARCH_MODE),
         AI4RAGParamNames.RETRIEVAL_METHOD: rag_params.get(AI4RAGParamNames.RETRIEVAL_METHOD),
-        AI4RAGParamNames.GRAPH_ROUTE_K: rag_params.get(AI4RAGParamNames.GRAPH_ROUTE_K),
+        AI4RAGParamNames.ROUTE_K: rag_params.get(AI4RAGParamNames.ROUTE_K),
         AI4RAGParamNames.GRAPH_SEMANTIC_WEIGHT: rag_params.get(AI4RAGParamNames.GRAPH_SEMANTIC_WEIGHT),
         AI4RAGParamNames.ENTITY_PIVOT_LIMIT: rag_params.get(AI4RAGParamNames.ENTITY_PIVOT_LIMIT),
         AI4RAGParamNames.RANKER_STRATEGY: rag_params.get(AI4RAGParamNames.RANKER_STRATEGY),

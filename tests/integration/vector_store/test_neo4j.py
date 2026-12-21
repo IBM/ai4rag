@@ -22,6 +22,47 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def test_graph_semantic_weight_changes_local_ranking():
+    """Run the weighted graph query against Neo4j with deterministic embeddings."""
+
+    class FixedEmbeddings:
+        model_id = "fixed-integration-embedding"
+        params = {"embedding_dimension": 2}
+        vectors = {"seed": [1.0, 0.0], "semantic": [0.9, 0.4], "supported": [0.0, 1.0]}
+
+        def embed_documents(self, texts):
+            return [self.vectors[text] for text in texts]
+
+        def embed_query(self, _query):
+            return self.vectors["seed"]
+
+    store = Neo4jGraphStore(embedding_model=FixedEmbeddings(), config=Neo4jConfig.from_env())
+    try:
+        store.add_documents([AI4RAGChunk(text=text) for text in FixedEmbeddings.vectors])
+        store._ensure_kg_schema(wait_until_online=True)
+        with store._driver.session(database=store._config.database) as session:
+            session.run(
+                "MATCH (seed:Chunk {collection: $col, text: 'seed'}), "
+                "(semantic:Chunk {collection: $col, text: 'semantic'}), "
+                "(supported:Chunk {collection: $col, text: 'supported'}) "
+                "CREATE (a:__Entity__ {id: $col + '-a', name: 'a', ai4rag_kg_collections: [$col]}), "
+                "(b:__Entity__ {id: $col + '-b', name: 'b', ai4rag_kg_collections: [$col]}), "
+                "(c:__Entity__ {id: $col + '-c', name: 'c', ai4rag_kg_collections: [$col]}) "
+                "CREATE (a)-[:FROM_CHUNK]->(seed), (a)-[:FROM_CHUNK]->(semantic), "
+                "(b)-[:FROM_CHUNK]->(seed), (b)-[:FROM_CHUNK]->(supported), "
+                "(c)-[:FROM_CHUNK]->(seed), (c)-[:FROM_CHUNK]->(supported)",
+                col=store.collection_name,
+            ).consume()
+
+        semantic = store._search_local_route([1.0, 0.0], 1, graph_semantic_weight=1.0, entity_pivot_limit=0)
+        supported = store._search_local_route([1.0, 0.0], 1, graph_semantic_weight=0.0, entity_pivot_limit=0)
+        assert semantic[0][0].text == "semantic"
+        assert supported[0][0].text == "supported"
+    finally:
+        store.clean_collection()
+        store.close()
+
+
 class TestNeo4jIntegration:
     """Full create → add → search → build_kg → clean lifecycle against a live Neo4j server.
 
