@@ -370,6 +370,13 @@ graph indexing, and drops the hybrid ranker parameters entirely:
 | `graph_semantic_weight` | `(0.5, 0.7, 0.8)` | Categorical |
 | `entity_pivot_limit` | `(3, 5)` | Categorical |
 
+The graph retrieval dimensions control:
+
+- `route_k`: the number of candidates requested from each retrieval route before fusion.
+- `graph_semantic_weight`: the weight given to semantic similarity when scoring local graph candidates;
+  the remaining weight is given to graph support.
+- `entity_pivot_limit`: the maximum number of highest-degree entity pivots used for relationship traversal.
+
 `ranker_strategy`, `ranker_k`, and `ranker_alpha` are not part of the default set for Neo4j.
 Graph route sizes must be at least `number_of_chunks`; incompatible combinations are excluded.
 When custom chunk counts exceed the default route sizes, the default route dimension expands to cover them.

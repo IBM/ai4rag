@@ -223,7 +223,8 @@ Graph retrieval controls are published in `settings.retrieval`.
 The `agentic_graph_rag` template calls `Retriever.retrieve(question)`, which passes
 `k`, graph mode, and graph options to `Neo4jGraphStore.search()`. The store computes
 one query embedding and shares it across both concurrent routes.
-By default, each requests `route_k = max(2 * k, 10)` candidates; fused output is trimmed to `k`.
+When `route_k` is not specified, each requests `max(2 * k, 10)` candidates; fused output is trimmed to `k`.
+Experiments normally select `route_k` from the search space.
 
 | Route | Implementation | Returned evidence |
 | --- | --- | --- |
@@ -246,7 +247,8 @@ Relationship pivots are ranked by their degree within the collection before the 
 Relationship-linked chunks are ranked by their own cosine similarity, then by the number of distinct related entities reached from those pivots and the shortest hop count, before the relationship-neighbor limit is applied.
 
 The local route independently rescores every selected chunk, including neighbors reached from multiple seeds.
-Its score is `0.8 * cosine_similarity + 0.2 * graph_strength / (1 + graph_strength)`.
+Its score is `w * cosine_similarity + (1 - w) * graph_strength / (1 + graph_strength)`,
+where `w` is `graph_semantic_weight` (default `0.8` for direct searches).
 Graph strength sums shared-entity counts and distinct related-entity counts discounted by hop length.
 Candidates sort by this score, then graph strength, then their stable canonical chunk ID—not Neo4j `elementId`.
 This is a lightweight bi-encoder rescore, not a cross-encoder judgment.
@@ -264,6 +266,7 @@ Hybrid settings (`ranker_strategy`, `ranker_k`, and `ranker_alpha`) do not apply
 | --- | --- | --- |
 | `number_of_chunks` / `k` | search-space value / caller input | Final count after route fusion. |
 | `route_k` | `max(2 * k, 10)` | Candidate count per route; can be overridden in `search()`. |
+| `graph_semantic_weight` | `0.8` | Weight from `0` to `1` for semantic similarity in local-route scoring; the remaining weight is assigned to graph support. |
 | `include_entity_neighbors` | `True` | Enables expansion through a shared entity. |
 | `entity_neighbor_limit` | `5` | Maximum entity-linked chunks kept per seed after relevance ranking. |
 | `entity_pivot_limit` | `3` | Highest-degree entity pivots used for relationship traversal; zero disables it. |
@@ -294,6 +297,7 @@ results = vector_store.search(
     query=question,
     k=5,
     search_mode="graph",
+    graph_semantic_weight=0.7,
     include_entity_neighbors=True,
     entity_neighbor_limit=5,
     entity_pivot_limit=5,
