@@ -5,14 +5,12 @@
 import logging
 import os
 import ssl
-from pathlib import Path
 
-import certifi
 import httpx
 from openai import APIConnectionError, DefaultHttpxClient, OpenAI
 
 from ai4rag import handler
-from ai4rag.utils.network import ensure_safe_url
+from ai4rag.utils.network import ensure_safe_url, mounted_tls_context
 
 _logger = logging.getLogger("maas-client")
 _logger.addHandler(handler)
@@ -36,21 +34,7 @@ def _get_maas_tls_verify(ca_bundle: str | None) -> ssl.SSLContext | str | None:
     explicit_bundle = ca_bundle or os.environ.get("MAAS_CA_BUNDLE")
     if explicit_bundle:
         return explicit_bundle
-    if os.environ.get("SSL_CERT_FILE"):
-        return None
-
-    directories = [Path(value) for value in os.environ.get("SSL_CERT_DIR", "").split(os.pathsep) if value]
-    bundles = [directory / "ca.crt" for directory in directories if (directory / "ca.crt").is_file()]
-    if not bundles:
-        return None
-
-    context = ssl.create_default_context(cafile=certifi.where())
-    # Keep hashed-directory trust too: loading plain PEMs must only add roots.
-    for directory in directories:
-        context.load_verify_locations(capath=str(directory))
-    for bundle in bundles:
-        context.load_verify_locations(cafile=str(bundle))
-    return context
+    return mounted_tls_context()
 
 
 def create_maas_client(base_url: str, api_key: str, ca_bundle: str | None = None) -> OpenAI:

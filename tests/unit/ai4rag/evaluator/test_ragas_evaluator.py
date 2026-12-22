@@ -137,3 +137,24 @@ class TestRagasEvaluatorEndToEnd:
 
         with pytest.raises(EvaluationError):
             evaluator.evaluate_metrics(sample_evaluation_data, [Metrics.RAGAS_FAITHFULNESS])
+
+
+@requires_ragas
+@pytest.mark.parametrize(
+    "with_embeddings,request_relevancy,has_adapter", [(False, True, False), (True, False, False), (True, True, True)]
+)
+def test_optional_embedding_capability(mocker, sample_evaluation_data, with_embeddings, request_relevancy, has_adapter):
+    evaluator = RagasEvaluator(model=_make_model(), embedding_model=MagicMock() if with_embeddings else None)
+    metric_list = [Metrics.RAGAS_FAITHFULNESS]
+    if request_relevancy:
+        metric_list.append(Metrics.RAGAS_ANSWER_RELEVANCY)
+    adapter = mocker.patch("ai4rag.evaluator.ragas_evaluator.AI4RAGRagasEmbeddings")
+    mocker.patch("ai4rag.evaluator.ragas_evaluator.AI4RAGRagasLLM")
+    evaluate = mocker.patch("ragas.evaluate")
+    evaluate.return_value.to_pandas.return_value = pd.DataFrame({"answer_relevancy": [1, 1], "faithfulness": [1, 1]})
+    result = evaluator.evaluate_metrics(sample_evaluation_data, metric_list)
+    assert [m["name"] for m in result["metrics"]] == (
+        ["faithfulness", "answer_relevancy"] if has_adapter else ["faithfulness"]
+    )
+    assert adapter.called == has_adapter
+    assert evaluate.call_args.kwargs["embeddings"] is (adapter.return_value if has_adapter else None)

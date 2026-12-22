@@ -3,12 +3,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # -----------------------------------------------------------------------------
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Literal, TypeAlias, TypedDict
+from typing import Any, Literal, Sequence, TypeAlias, TypedDict
 
 from ai4rag import logger
 from ai4rag.core.experiment.benchmark_data import BenchmarkData
 from ai4rag.core.experiment.exception_handler import GenerationError
-from ai4rag.evaluator.base_evaluator import EvaluationData, EvaluationMetricsResult, QuestionMetric
+from ai4rag.evaluator.base_evaluator import BaseEvaluator, EvaluationData, EvaluationMetricsResult, QuestionMetric
+from ai4rag.evaluator.custom_metrics import apply_custom_metrics
+from ai4rag.evaluator.metric import RAGMetric
 from ai4rag.rag.embedding.base_model import BaseEmbeddingModel
 from ai4rag.rag.foundation_models.base_model import BaseFoundationModel
 from ai4rag.rag.template.base_template import BaseRAGTemplate
@@ -290,3 +292,29 @@ def merge_evaluation_results(results: list[EvaluationMetricsResult]) -> Evaluati
         metrics=all_metrics,
         question_scores=[{"question_id": qid, "metrics": qmetrics} for qid, qmetrics in scores_by_qid.items()],
     )
+
+
+def evaluate_data(
+    evaluators: Sequence[BaseEvaluator], eval_data: list[EvaluationData], metrics: Sequence[RAGMetric]
+) -> EvaluationMetricsResult:
+    """Dispatch selected metrics to each evaluator and merge by positional question ID."""
+    evaluator_map: dict[str, BaseEvaluator] = {e.EVALUATOR_TYPE: e for e in evaluators}
+    metrics_by_type: dict[str, list[RAGMetric]] = {}
+    for m in metrics:
+        if m.evaluator != "custom":
+            metrics_by_type.setdefault(m.evaluator, []).append(m)
+    partial_results: list[EvaluationMetricsResult] = []
+    for eval_type, type_metrics in metrics_by_type.items():
+        evaluator = evaluator_map.get(eval_type)
+        if evaluator is None:
+            logger.debug(
+                "No evaluator registered for type '%s'; skipping metrics %s.",
+                eval_type,
+                [m.name for m in type_metrics],
+            )
+            continue
+        partial_results.append(evaluator.evaluate_metrics(evaluation_data=eval_data, metrics=type_metrics))
+
+    result = merge_evaluation_results(partial_results)
+    apply_custom_metrics(scores=result, metrics=metrics)
+    return result

@@ -2,7 +2,7 @@
 # Copyright IBM Corp. 2025-2026
 # SPDX-License-Identifier: Apache-2.0
 # -----------------------------------------------------------------------------
-from typing import Iterator
+from typing import Iterator, Literal
 
 import pandas as pd
 
@@ -21,6 +21,8 @@ class BenchmarkData:
     benchmark_data : pandas.DataFrame
         Benchmark Data given as DataFrame.It should be tabular data that contains
         questions, answers and correct_answer_document_keys columns.
+    mode : {"document", "custom"}
+        Custom benchmarks discard document keys and require nonblank text.
 
     Attributes
     ----------
@@ -57,15 +59,25 @@ class BenchmarkData:
     CORRECT_ANSWERS = "correct_answers"
     DOC_KEYS = "correct_answer_document_keys"
 
-    def __init__(self, benchmark_data: pd.DataFrame):
+    def __init__(self, benchmark_data: pd.DataFrame, *, mode: Literal["document", "custom"] = "document") -> None:
+        if mode not in ("document", "custom"):
+            raise BenchmarkDataValueError("Unknown benchmark mode.")
+        self._mode = mode
         if len(benchmark_data) == 0:
             raise BenchmarkDataValueError("There are no records in the benchmark data.")
         self._benchmark_data = benchmark_data
+        if mode == "custom":
+            required = [self.QUESTION, self.CORRECT_ANSWERS]
+            if not set(required) <= set(benchmark_data.columns):
+                raise BenchmarkDataValueError("Custom benchmark requires question and correct_answers.")
+            self._benchmark_data = benchmark_data[required]
 
         self.questions: list[str] = list(self._benchmark_data[self.QUESTION])
         self.correct_answers: list[list[str]] = list(self._benchmark_data[self.CORRECT_ANSWERS])
 
-        if self.DOC_KEYS not in self._benchmark_data.columns:
+        if mode == "custom":
+            self._document_keys = [[] for _ in self.questions]
+        elif self.DOC_KEYS not in self._benchmark_data.columns:
             raise BenchmarkDataValueError(
                 f"Benchmark data must contain '{self.DOC_KEYS}'. "
                 "Each record needs a list of keys identifying the ground-truth documents. "
@@ -73,7 +85,8 @@ class BenchmarkData:
                 "loaded from a local folder, or its object key when they are extracted from "
                 "object storage."
             )
-        self.document_keys: list[list[str]] = list(self._benchmark_data[self.DOC_KEYS])
+        else:
+            self.document_keys = list(self._benchmark_data[self.DOC_KEYS])
 
         self._questions_ids = [f"q{idx}" for idx in range(len(self.questions))]
 
@@ -112,7 +125,7 @@ class BenchmarkData:
             sample = self._benchmark_data.copy()
         else:
             sample = self._benchmark_data.sample(n=n_records, random_state=random_seed)
-        return self.__class__(benchmark_data=sample)
+        return self.__class__(benchmark_data=sample, mode=self._mode)
 
     @property
     def questions(self) -> list[str]:
@@ -122,7 +135,7 @@ class BenchmarkData:
     @questions.setter
     def questions(self, val: list[str]) -> None:
         """Validate whether questions is a list of not empty strings"""
-        _validate_list_of_strings(val, self.QUESTION)
+        _validate_list_of_strings(val, self.QUESTION, nonblank=self._mode == "custom")
 
         self._questions = val
 
@@ -135,12 +148,14 @@ class BenchmarkData:
     def correct_answers(self, val: list[list[str]]) -> None:
         """Validate whether each element is a non-empty list of not empty strings"""
         for el in val:
+            if self._mode == "custom" and not isinstance(el, list):
+                raise BenchmarkDataValueError(f"Incorrect '{self.CORRECT_ANSWERS}' value: expected a list of answers.")
             if not el:
                 raise BenchmarkDataValueError(
                     f"Incorrect '{self.CORRECT_ANSWERS}' value: each question must have at least one "
                     "correct answer, got an empty list."
                 )
-            _validate_list_of_strings(el, self.CORRECT_ANSWERS)
+            _validate_list_of_strings(el, self.CORRECT_ANSWERS, nonblank=self._mode == "custom")
         self._correct_answers = val
 
     @property
@@ -166,7 +181,7 @@ class BenchmarkData:
         return self._questions_ids
 
 
-def _validate_list_of_strings(elements: list[str], key: str) -> None:
+def _validate_list_of_strings(elements: list[str], key: str, *, nonblank: bool = False) -> None:
     """
     Validate whether list of values is actually list of not-empty strings.
 
@@ -185,5 +200,5 @@ def _validate_list_of_strings(elements: list[str], key: str) -> None:
     """
 
     for element in elements:
-        if not isinstance(element, str) or not element:
+        if not isinstance(element, str) or not element or (nonblank and not element.strip()):
             raise BenchmarkDataValueError(f"Incorrect '{key}' value: '{element}'.")

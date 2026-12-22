@@ -19,13 +19,14 @@ from ai4rag.core.experiment.exception_handler import (
     IndexingError,
     VectorStoreInitializationError,
 )
-from ai4rag.core.experiment.pattern_payload import build_pattern_payload
+from ai4rag.core.experiment.pattern_payload import build_pattern_payload, pattern_suffix
 from ai4rag.core.experiment.results import EvaluationResult, ExperimentResults
 from ai4rag.core.experiment.utils import (
     RAGChunkingParamsType,
     RAGExperimentError,
     RAGParamsType,
     build_evaluation_data,
+    evaluate_data,
     get_chunking_params,
     get_retrieval_params,
     merge_evaluation_results,
@@ -913,26 +914,7 @@ class AI4RAGExperiment:
     def _evaluate_data(self, eval_data: list[EvaluationData], metrics: Sequence[RAGMetric]) -> EvaluationMetricsResult:
         """Dispatch selected metrics to their evaluators and combine the scores."""
 
-        evaluator_map: dict[str, BaseEvaluator] = {e.EVALUATOR_TYPE: e for e in self.evaluators}
-        metrics_by_type: dict[str, list[RAGMetric]] = {}
-        for m in metrics:
-            if m.evaluator != "custom":
-                metrics_by_type.setdefault(m.evaluator, []).append(m)
-        partial_results: list[EvaluationMetricsResult] = []
-        for eval_type, type_metrics in metrics_by_type.items():
-            evaluator = evaluator_map.get(eval_type)
-            if evaluator is None:
-                logger.debug(
-                    "No evaluator registered for type '%s'; skipping metrics %s.",
-                    eval_type,
-                    [m.name for m in type_metrics],
-                )
-                continue
-            partial_results.append(evaluator.evaluate_metrics(evaluation_data=eval_data, metrics=type_metrics))
-
-        result = merge_evaluation_results(partial_results)
-        apply_custom_metrics(scores=result, metrics=metrics)
-        return result
+        return evaluate_data(self.evaluators, eval_data, metrics)
 
     def _ensure_index(
         self, vector_store: BaseVectorStore, chunking_params: RAGChunkingParamsType, embedding_model_id: str
@@ -1018,11 +1000,4 @@ class AI4RAGExperiment:
         n_known = len(self.known_observations) if self.known_observations else 0
         return f"Pattern{self._pattern_suffix(n_known + len(self.results) + 1)}"
 
-    @staticmethod
-    def _pattern_suffix(index: int) -> str:
-        """Return the one-based spreadsheet-style alphabetic suffix for a pattern."""
-        suffix: list[str] = []
-        while index:
-            index, remainder = divmod(index - 1, 26)
-            suffix.append(chr(ord("A") + remainder))
-        return "".join(reversed(suffix))
+    _pattern_suffix = staticmethod(pattern_suffix)

@@ -7,8 +7,13 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from ai4rag import logger
-from ai4rag.core.hpo.base_optimizer import BaseOptimizer, FailedIterationError, OptimizationError, OptimizerSettings
-from ai4rag.search_space.src.search_space import SearchSpace
+from ai4rag.core.hpo.base_optimizer import (
+    BaseOptimizer,
+    FailedIterationError,
+    OptimizationError,
+    OptimizerSettings,
+    OptimizerSpace,
+)
 
 __all__ = ["RandomOptimizer", "RandomOptSettings", "FailedIterationError"]
 
@@ -31,7 +36,7 @@ class RandomOptimizer(BaseOptimizer):
     """Optimizer running random search on the given search space."""
 
     def __init__(
-        self, objective_function: Callable[[dict], float], search_space: SearchSpace, settings: RandomOptSettings
+        self, objective_function: Callable[[dict], float], search_space: OptimizerSpace, settings: RandomOptSettings
     ):
         super().__init__(objective_function, search_space, settings)
         self._evaluated_combinations = []
@@ -84,7 +89,7 @@ class RandomOptimizer(BaseOptimizer):
         """
 
         try:
-            logger.info("Evaluating objective function with parameters: %s", params)
+            logger.info("Evaluating candidate objective.")
             loss = self.objective_function(params)
 
         except FailedIterationError:

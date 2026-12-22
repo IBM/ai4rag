@@ -17,8 +17,13 @@ from pygam import s as gam_s
 from sklearn.preprocessing import LabelEncoder
 
 from ai4rag import logger
-from ai4rag.core.hpo.base_optimizer import BaseOptimizer, FailedIterationError, OptimizationError, OptimizerSettings
-from ai4rag.search_space.src.search_space import SearchSpace
+from ai4rag.core.hpo.base_optimizer import (
+    BaseOptimizer,
+    FailedIterationError,
+    OptimizationError,
+    OptimizerSettings,
+    OptimizerSpace,
+)
 
 __all__ = ["GAMOptSettings", "GAMOptimizer"]
 
@@ -171,7 +176,7 @@ class GAMOptSettings(OptimizerSettings):
                 raise ValueError("max_iterations cannot exceed max_evals.")
 
 
-class GAMOptimizer(BaseOptimizer):
+class GAMOptimizer(BaseOptimizer):  # pylint: disable=too-many-instance-attributes
     """
     Optimizer based on Generalized Additive Models.
     Trained model is used to suggest next node in the search space
@@ -192,6 +197,11 @@ class GAMOptimizer(BaseOptimizer):
     settings : GAMOptSettings
         Instance with settings required for configuring the optimization process.
 
+    first_candidate : dict | None
+        Evaluate this member first during warm-up, counting its actual outcome.
+    replace_failed_outputs : bool, default=False
+        Use spare evaluation budget to fill GAM publication slots after candidate failures.
+
     Attributes
     ----------
     evaluations : list[dict]
@@ -206,11 +216,18 @@ class GAMOptimizer(BaseOptimizer):
     def __init__(
         self,
         objective_function: Callable[[dict], float],
-        search_space: SearchSpace,
+        search_space: OptimizerSpace,
         settings: GAMOptSettings,
         known_observations: list[dict] | None = None,
+        *,
+        first_candidate: dict | None = None,
+        replace_failed_outputs: bool = False,
     ):
         super().__init__(objective_function, search_space, settings)
+        if first_candidate is not None and first_candidate not in search_space.combinations:
+            raise ValueError("First candidate must belong to the search space.")
+        self.first_candidate = first_candidate
+        self.replace_failed_outputs = replace_failed_outputs
         self.evaluations = []
         self._evaluated_combinations = []
         self._typed_encoders_with_columns: list[tuple[str, LabelEncoder]] = []
@@ -277,8 +294,11 @@ class GAMOptimizer(BaseOptimizer):
             )
         self._remaining_gam_output_capacity = max(0, self.max_iterations - self.warm_start_output_count)
         try:
-            for _ in range(self._get_gam_iterations_limit()):
+            while self._remaining_gam_output_capacity and self._get_iterations_limit():
+                previous_count = len(self.evaluations)
                 self._run_iteration()
+                if len(self.evaluations) == previous_count:
+                    break
         finally:
             self._remaining_gam_output_capacity = None
 
@@ -303,12 +323,6 @@ class GAMOptimizer(BaseOptimizer):
         """
         iterations_limit = ceil((self.max_evals - len(self.evaluations)) / self.settings.evals_per_trial)
         return max(0, iterations_limit)
-
-    def _get_gam_iterations_limit(self) -> int:
-        """Return GAM iteration count after reserving the actual warm-start output slot."""
-        gam_output_count = max(0, self.max_iterations - self.warm_start_output_count)
-        gam_iterations = ceil(gam_output_count / self.settings.evals_per_trial)
-        return min(gam_iterations, self._get_iterations_limit())
 
     @property
     def warm_start_output_count(self) -> int:
@@ -489,6 +503,13 @@ class GAMOptimizer(BaseOptimizer):
         if len(self.evaluations) >= self.max_evals:
             return
 
+        if self.first_candidate is not None and self.first_candidate not in self._evaluated_combinations:
+            self._evaluate_warm_start_combinations([self.first_candidate], effective_target, successful_evaluations)
+            successful_evaluations += int(_is_finite_score(self.evaluations[-1]["score"]))
+            self.warm_start_evaluation_count = len(self.evaluations)
+            if len(self.evaluations) >= self.max_evals:
+                return
+
         combinations_local = self._prepare_warm_start_combinations(effective_target, successful_evaluations)
         discrete_cols_in_space = _get_discrete_column_values(combinations_local)
         self._evaluate_warm_start_combinations(combinations_local, effective_target, successful_evaluations)
@@ -524,6 +545,11 @@ class GAMOptimizer(BaseOptimizer):
                 combinations_local,
                 self.settings.fields_to_balance or [],
                 coverage_target=effective_target - successful_evaluations,
+                initial=(
+                    [e for e in self.evaluations if _is_finite_score(e["score"])]
+                    if self.first_candidate is not None
+                    else None
+                ),
             )
 
         # "random": use shuffled list as-is
@@ -554,16 +580,16 @@ class GAMOptimizer(BaseOptimizer):
         evaluations: list[dict],
         n_random_nodes: int,
     ) -> None:
-        uncovered_by_col: dict[str, list[str]] = {}
+        uncovered_by_col: dict[str, int] = {}
         for col, vals_in_space in discrete_cols_in_space.items():
             covered = {_str_val(e.get(col)) for e in evaluations if _is_finite_score(e.get("score"))}
             uncovered = vals_in_space - covered
             if uncovered:
-                uncovered_by_col[col] = sorted(uncovered)
+                uncovered_by_col[col] = len(uncovered)
         if uncovered_by_col:
             logger.warning(
                 "n_random_nodes=%d was too small to cover all discrete column values. "
-                "Uncovered values by column: %s. Consider increasing n_random_nodes.",
+                "Uncovered value counts by column: %s. Consider increasing n_random_nodes.",
                 n_random_nodes,
                 uncovered_by_col,
             )
@@ -623,7 +649,10 @@ class GAMOptimizer(BaseOptimizer):
     # The iteration coordinates data preparation, surrogate fitting, prediction, and evaluation.
     # pylint: disable=too-many-locals,too-many-branches
     def _get_balanced_combinations(
-        combinations: list[dict], fields_to_balance: list[str], coverage_target: int | None = None
+        combinations: list[dict],
+        fields_to_balance: list[str],
+        coverage_target: int | None = None,
+        initial: list[dict] | None = None,
     ) -> list[dict]:
         """Order combinations to cover balanced tuples and other field values early.
 
@@ -670,7 +699,13 @@ class GAMOptimizer(BaseOptimizer):
 
         # Give every balanced tuple one slot. Choose the tuple that can add the
         # most coverage next, rather than letting input order decide coverage.
-        unrepresented = list(outer_buckets)
+        for combination in initial or []:
+            key = _outer_key(combination)
+            if key in selections_per_tuple:
+                selections_per_tuple[key] += 1
+            for field in non_balanced_fields:
+                covered_values[field].add(_str_val(combination.get(field)))
+        unrepresented = [key for key in outer_buckets if not selections_per_tuple[key]]
         while unrepresented:
             best_bucket = max(
                 unrepresented,
@@ -827,8 +862,10 @@ class GAMOptimizer(BaseOptimizer):
             score = self._objective_function(params)
             self._evaluated_combinations.append(params)
             self.evaluations.append(params | {"score": score})
-        if self._remaining_gam_output_capacity is not None:
-            self._remaining_gam_output_capacity -= n_to_evaluate
+            if self._remaining_gam_output_capacity is not None and (
+                not self.replace_failed_outputs or _is_finite_score(score)
+            ):
+                self._remaining_gam_output_capacity -= 1
 
     @staticmethod
     def _get_remaining_evaluations(all_combinations: list[dict], evaluations: list[dict]) -> list[dict]:
@@ -874,7 +911,7 @@ class GAMOptimizer(BaseOptimizer):
         """
 
         try:
-            logger.info("Evaluating objective function with parameters: %s", params)
+            logger.info("Evaluating candidate objective.")
             loss = self.objective_function(params)
 
         except FailedIterationError:
@@ -882,7 +919,7 @@ class GAMOptimizer(BaseOptimizer):
             loss = None
 
         if loss is not None and not _is_finite_score(loss):
-            logger.warning("Discarding non-finite objective score for parameters: %s", params)
+            logger.warning("Discarding non-finite objective score.")
             loss = None
 
         return loss

@@ -106,6 +106,12 @@ class EvaluationPayload(TypedDict):
     metrics: list[AggregateMetricPayload]
 
 
+class EndpointSettings(TypedDict):
+    """Effective request before question injection."""
+
+    request: dict
+
+
 class PatternPayload(TypedDict):
     """Payload passed to :meth:`BaseEventHandler.on_pattern_creation`."""
 
@@ -114,7 +120,7 @@ class PatternPayload(TypedDict):
     max_combinations: int
     evaluation: EvaluationPayload
     duration_seconds: int
-    settings: PatternSettings
+    settings: PatternSettings | EndpointSettings
     iteration: int
 
 
@@ -127,7 +133,7 @@ class AnswerContext(TypedDict):
     """Single retrieved chunk with its source document."""
 
     text: str
-    document_key: str
+    document_key: NotRequired[str]
 
 
 class EvaluationMetricRecord(TypedDict):
@@ -144,7 +150,8 @@ class EvaluationRecord(TypedDict):
     question: str
     correct_answers: list[str]
     answer: str
-    answer_contexts: list[AnswerContext]
+    question_id: NotRequired[str]
+    answer_contexts: NotRequired[list[AnswerContext]]
     metrics: list[EvaluationMetricRecord]
 
 
