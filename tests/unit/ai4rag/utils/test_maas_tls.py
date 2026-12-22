@@ -295,3 +295,19 @@ def test_agent_preserves_a_direct_clients_custom_ca(https_maas, mounted_bundle, 
         chat_model = agent.chat_model
         assert chat_model.root_client is client
         assert chat_model.invoke("test").content == "trusted"
+
+
+def test_mapped_endpoint_uses_verified_connection_trust(https_maas, mounted_bundle, monkeypatch):
+    from ai4rag.rag.template.endpoint import EndpointError, create_endpoint_template
+
+    config = {
+        "protocol": "http_json",
+        "request": {"query": ""},
+        "mapping": {"question": "/query", "answer": "/choices/0/message/content"},
+    }
+    url = https_maas + "/predict"
+    with create_endpoint_template(config, endpoint_url=url) as template:
+        assert template.generate("Q").answer == "trusted"
+    monkeypatch.delenv("SSL_CERT_DIR")
+    with create_endpoint_template(config, endpoint_url=url) as template, pytest.raises(EndpointError):
+        template.generate("Q")

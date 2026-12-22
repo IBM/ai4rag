@@ -4,11 +4,23 @@
 # -----------------------------------------------------------------------------
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass
-from typing import Any, Callable
-
-from ai4rag.search_space.src.search_space import SearchSpace
+from typing import Any, Callable, Protocol
 
 __all__ = ["BaseOptimizer", "OptimizerSettings", "OptimizationError", "FailedIterationError"]
+
+
+class OptimizerSpace(Protocol):
+    """Finite candidate space consumed by the optimizers."""
+
+    @property
+    def combinations(self) -> list[dict]:
+        """Return the candidate rows."""
+        ...
+
+    @property
+    def max_combinations(self) -> int:
+        """Return the distinct candidate count."""
+        ...
 
 
 class OptimizationError(Exception):
@@ -82,7 +94,7 @@ class BaseOptimizer(ABC):
     def __init__(
         self,
         objective_function: Callable[[dict], float],
-        search_space: SearchSpace,
+        search_space: OptimizerSpace,
         settings: OptimizerSettings,
     ):
         self.objective_function = objective_function

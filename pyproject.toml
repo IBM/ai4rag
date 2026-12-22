@@ -30,6 +30,8 @@ dynamic = ["version"]
 dependencies = [
   "boto3>=1.28",
   "certifi",
+  "httpx>=0.28,<1",
+  "jsonschema>=4,<5",
   "docling-slim[feat-chunking]~=2.145.0",
   "langchain>=1.4,<2",
   "langchain-openai>=1.6,<2",

@@ -10,6 +10,7 @@ precision/recall) as an independent alternative to the in-house LLM judge.
 
 import logging
 import math
+from copy import copy
 from typing import Any, Sequence
 
 from ai4rag.core.experiment.exception_handler import EvaluationError
@@ -48,7 +49,7 @@ class RagasEvaluator(BaseEvaluator):
     ----------
     model : BaseFoundationModel
         Foundation model used by RAGAS as the evaluating LLM.
-    embedding_model : BaseEmbeddingModel
+    embedding_model : BaseEmbeddingModel | None, default=None
         Embedding model used by RAGAS metrics that require embeddings
         (e.g. ``answer_relevancy``).
     timeout : int, default=1200
@@ -76,7 +77,7 @@ class RagasEvaluator(BaseEvaluator):
     def __init__(
         self,
         model: BaseFoundationModel,
-        embedding_model: BaseEmbeddingModel,
+        embedding_model: BaseEmbeddingModel | None = None,
         *,
         timeout: int = 1200,
         max_workers: int = 4,
@@ -94,7 +95,9 @@ class RagasEvaluator(BaseEvaluator):
         metrics: Sequence[RAGMetric],
     ) -> EvaluationMetricsResult:
         """Evaluate responses with the configured RAGAS metrics."""
-        supported = [m for m in metrics if m.evaluator == self.EVALUATOR_TYPE and m.name in self._METRIC_SPECS]
+        supported = [
+            m for m in metrics if m.evaluator == self.EVALUATOR_TYPE and m.name in self.get_supported_metrics()
+        ]
         if not supported or not evaluation_data:
             return EvaluationMetricsResult(metrics=[], question_scores=[])
 
@@ -154,7 +157,8 @@ class RagasEvaluator(BaseEvaluator):
         columns: dict[str, str] = {}
         for metric in supported:
             ragas_key, column = self._METRIC_SPECS[metric.name]
-            ragas_metrics.append(registry[ragas_key])
+            # Ragas attaches models to each metric for the duration of evaluate().
+            ragas_metrics.append(copy(registry[ragas_key]))
             columns[metric.name] = column
         return ragas_metrics, columns
 
@@ -218,7 +222,12 @@ class RagasEvaluator(BaseEvaluator):
             dataset=dataset,
             metrics=ragas_metrics,
             llm=AI4RAGRagasLLM(self.model, max_completion_tokens=self.max_completion_tokens),
-            embeddings=AI4RAGRagasEmbeddings(self.embedding_model),
+            embeddings=(
+                AI4RAGRagasEmbeddings(self.embedding_model)
+                if self.embedding_model is not None
+                and any(metric.name == "answer_relevancy" for metric in ragas_metrics)
+                else None
+            ),
             run_config=run_config,
             raise_exceptions=False,
             show_progress=False,
@@ -333,4 +342,4 @@ class RagasEvaluator(BaseEvaluator):
         list[str]
             The ai4rag metric names this evaluator can score.
         """
-        return list(self._METRIC_SPECS.keys())
+        return [name for name in self._METRIC_SPECS if self.embedding_model is not None or name != "answer_relevancy"]

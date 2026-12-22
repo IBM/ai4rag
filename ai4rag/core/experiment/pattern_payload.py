@@ -56,18 +56,16 @@ def build_pattern_payload(
     if vector_store_provider == "neo4j" and "knowledge_graph" in indexing_params:
         indexing_payload["graph_extraction"] = indexing_params["knowledge_graph"].get("effective_extraction_config")
 
-    # Different evaluators can report a metric with the same name.
-    objective = (optimization_metric.name, optimization_metric.evaluator)
-    metrics_payload = [
-        {**metric, "optimization_metric": True} if (metric["name"], metric["evaluator"]) == objective else metric
-        for metric in evaluation_result.scores["metrics"]
-    ]
     return {
-        "name": pattern_name,
-        "template_id": evaluation_result.rag_params["template_id"],
-        "max_combinations": max_combinations,
-        "evaluation": {"metrics": metrics_payload},
-        "duration_seconds": int(evaluation_result.execution_time),
+        **pattern_metadata(
+            pattern_name,
+            iteration,
+            evaluation_result.rag_params["template_id"],
+            max_combinations,
+            evaluation_result.execution_time,
+            evaluation_result.scores["metrics"],
+            optimization_metric,
+        ),
         "settings": {
             "store_binding": {
                 "provider_type": vector_store_provider,
@@ -77,7 +75,6 @@ def build_pattern_payload(
             "retrieval": retrieval_payload,
             "generation": evaluation_result.rag_params.get("generation"),
         },
-        "iteration": iteration,
     }
 
 
@@ -103,3 +100,38 @@ def _build_retrieval_payload(retrieval_params: dict[str, Any]) -> dict[str, Any]
             if key in retrieval_params:
                 payload[key] = retrieval_params[key]
     return payload
+
+
+def pattern_metadata(
+    pattern_name: str,
+    iteration: int,
+    template_id: str,
+    max_combinations: int,
+    duration_seconds: float,
+    metrics: list[dict],
+    optimization_metric: RAGMetric,
+) -> dict:
+    """Build common event metadata, marking the exact evaluator and objective pair."""
+    # Different evaluators can report a metric with the same name.
+    objective = (optimization_metric.name, optimization_metric.evaluator)
+    metrics_payload = [
+        {**metric, "optimization_metric": True} if (metric["name"], metric["evaluator"]) == objective else metric
+        for metric in metrics
+    ]
+    return {
+        "iteration": iteration,
+        "name": pattern_name,
+        "template_id": template_id,
+        "max_combinations": max_combinations,
+        "evaluation": {"metrics": metrics_payload},
+        "duration_seconds": int(duration_seconds),
+    }
+
+
+def pattern_suffix(index: int) -> str:
+    """Return the one-based spreadsheet-style alphabetic suffix for a pattern."""
+    suffix: list[str] = []
+    while index:
+        index, remainder = divmod(index - 1, 26)
+        suffix.append(chr(ord("A") + remainder))
+    return "".join(reversed(suffix))

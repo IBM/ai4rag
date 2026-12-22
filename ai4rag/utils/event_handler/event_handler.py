@@ -33,9 +33,9 @@ class LocalEventHandler(BaseEventHandler):
         conversations: list[dict] | None = None,
         **kwargs,
     ) -> None:
-        logger.debug("LocalEventHandler ::: Pattern creation ::: %s", payload)
         pattern_name = payload.get("name", "default_pattern_name")
 
+        logger.debug("LocalEventHandler ::: Pattern creation ::: %s", pattern_name)
         if self.output_path:
             dir_path = self.output_path / pattern_name
             dir_path.mkdir(exist_ok=False, parents=True)
