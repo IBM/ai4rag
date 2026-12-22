@@ -80,6 +80,9 @@ For OCR and audio ingestion, install `ai4rag[text-extraction]`. This extra inclu
 `rapidocr~=3.9.2`, `onnxruntime~=1.32.0`, and `huggingface-hub>=0.30,<2` along with
 Docling's conversion and audio dependencies. Both the core package and this extra
 require `docling-slim~=2.145.0`, including upstream security fixes.
+For CUDA extraction, use `ai4rag[text-extraction-gpu]` instead of the CPU extra;
+it requires compatible CUDA-enabled PyTorch and ONNX Runtime GPU wheels. Do not
+install the CPU and CUDA extraction extras together.
 Audio extraction also requires the system `ffmpeg` executable on `PATH` with
 support for the input codec.
 
