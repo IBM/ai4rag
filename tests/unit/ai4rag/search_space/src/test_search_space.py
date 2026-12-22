@@ -331,6 +331,9 @@ class TestGetDefaultSearchSpaceParameters:
 
         assert "search_mode" in param_map
         assert param_map["search_mode"].values == ("graph",)
+        assert param_map["route_k"].values == (10, 20)
+        assert param_map["graph_semantic_weight"].values == (0.5, 0.7, 0.8)
+        assert param_map["entity_pivot_limit"].values == (3, 5)
 
         assert param_map["chunk_size"].values == (1024,), "chunk_size must be fixed at 1024 for neo4j"
         assert param_map["chunk_overlap"].values == (0, 64), "Neo4j must allow zero overlap and the 64-token default"
@@ -361,8 +364,46 @@ class TestAI4RAGSearchSpaceHybridDefaults:
         ss = AI4RAGSearchSpace(params=list(_REQUIRED_PARAMS), vector_store_type="neo4j")
 
         assert ss["search_mode"].values == ("graph",)
+        assert ss["route_k"].values == (10, 20)
+        assert ss["graph_semantic_weight"].values == (0.5, 0.7, 0.8)
+        assert ss["entity_pivot_limit"].values == (3, 5)
         assert {combination["search_mode"] for combination in ss.combinations} == {"graph"}
         assert "ranker_strategy" not in {param.name for param in ss.params}
+
+    def test_neo4j_route_defaults_cover_custom_chunk_counts(self):
+        params = list(_REQUIRED_PARAMS) + [Parameter(name="number_of_chunks", values=(5, 50))]
+        space = AI4RAGSearchSpace(params=params, vector_store_type="neo4j")
+
+        assert space["route_k"].values == (10, 20, 50)
+        assert {candidate["route_k"] for candidate in space.combinations if candidate["number_of_chunks"] == 50} == {50}
+        assert all(candidate["route_k"] >= candidate["number_of_chunks"] for candidate in space.combinations)
+
+    def test_neo4j_filters_explicit_route_counts_below_requested_chunks(self):
+        params = list(_REQUIRED_PARAMS) + [
+            Parameter(name="number_of_chunks", values=(5, 50)),
+            Parameter(name="route_k", values=(10, 60)),
+        ]
+        space = AI4RAGSearchSpace(params=params, vector_store_type="neo4j")
+
+        assert {(candidate["number_of_chunks"], candidate["route_k"]) for candidate in space.combinations} == {
+            (5, 10),
+            (5, 60),
+            (50, 60),
+        }
+
+    def test_changing_chunk_count_updates_implicit_route_defaults(self):
+        space = AI4RAGSearchSpace(params=list(_REQUIRED_PARAMS), vector_store_type="neo4j")
+        space["number_of_chunks"] = Parameter(name="number_of_chunks", values=(50,))
+
+        assert {candidate["route_k"] for candidate in space.combinations} == {50}
+
+    def test_rejects_incompatible_explicit_route_counts(self):
+        params = list(_REQUIRED_PARAMS) + [
+            Parameter(name="number_of_chunks", values=(50,)),
+            Parameter(name="route_k", values=(10, 20)),
+        ]
+        with pytest.raises(ValueError, match="greater than or equal to number_of_chunks"):
+            AI4RAGSearchSpace(params=params, vector_store_type="neo4j")
 
     def test_includes_hybrid_params_by_default(self):
         ss = AI4RAGSearchSpace(params=list(_REQUIRED_PARAMS))

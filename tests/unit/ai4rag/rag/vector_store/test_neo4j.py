@@ -21,6 +21,7 @@ from openai import APIConnectionError, OpenAI
 
 from ai4rag.rag.chunking.chunk import AI4RAGChunk
 from ai4rag.rag.foundation_models.openai_model import OpenAIFoundationModel
+from ai4rag.rag.retrieval.retriever import Retriever
 from ai4rag.rag.vector_store.config import Neo4jConfig
 from ai4rag.rag.vector_store.neo4j import (
     Neo4jGraphStore,
@@ -506,6 +507,8 @@ class TestKGExtractionConfig:
         assert relationships["maxItems"] == KG_MAX_RELATIONSHIPS_PER_CHUNK
         # A chunk with no entities is valid, so the answer may omit the entry.
         assert "minItems" not in schema_properties["chunks"]
+        assert schema_properties["chunks"]["maxItems"] == 1
+        assert chunk_schema["properties"]["chunk_id"]["maxLength"] == KG_MAX_ID_CHARS
         assert nodes["items"]["properties"]["id"]["maxLength"] == KG_MAX_ID_CHARS
         assert nodes["items"]["properties"]["properties"]["properties"]["name"]["maxLength"] == KG_MAX_NAME_CHARS
         assert relationships["items"]["properties"]["start_node_id"]["maxLength"] == KG_MAX_ID_CHARS
@@ -516,12 +519,14 @@ class TestKGExtractionConfig:
             {"mode": "free", "max_entities_per_chunk": 3, "max_relationships_per_chunk": 4}
         )
 
-        chunk_schema = kg_extraction_json_schema_response_format(config)["json_schema"]["schema"]["properties"][
+        chunks_schema = kg_extraction_json_schema_response_format(config)["json_schema"]["schema"]["properties"][
             "chunks"
-        ]["items"]
+        ]
+        chunk_schema = chunks_schema["items"]
 
         assert chunk_schema["properties"]["nodes"]["maxItems"] == 3
         assert chunk_schema["properties"]["relationships"]["maxItems"] == 4
+        assert chunks_schema["maxItems"] == 1
 
     def test_free_mode_json_schema_falls_back_to_default_caps_for_unset_limits(self):
         """A raw config must never produce an unbounded array."""
@@ -596,7 +601,8 @@ def test_balanced_graph_query_limits_pivots_hops_and_related_chunks():
     assert "UNWIND hits AS hit" in query
     assert "sum(hit.strength) AS graph_strength" in query
     assert "vector.similarity.cosine(candidate.embedding, $query_vector)" in query
-    assert "0.8 * semantic_score + 0.2 * graph_strength / (1.0 + graph_strength)" in query
+    assert "$semantic_weight * semantic_score" in query
+    assert "(1.0 - $semantic_weight) * graph_strength / (1.0 + graph_strength)" in query
     assert "LIMIT $top_k" in query
     assert "ORDER BY score DESC, graph_strength DESC, candidate.id ASC" in query
     assert "RETURN candidate.text AS text" in query
@@ -846,7 +852,7 @@ class TestAddDocuments:
         """Few-shot examples specify both populated and empty chunk output."""
         store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
 
-        prompt = store._build_kg_extraction_prompt(self._make_chunks(1))
+        prompt = store._build_kg_extraction_prompt(self._make_chunks(1)[0])
 
         assert "Examples (format only; do not copy their facts or IDs):" in prompt
         assert '"chunk_id":"example-relationship"' in prompt
@@ -869,7 +875,7 @@ class TestAddDocuments:
         text = "A long canonical chunk. " * 200
         chunk = AI4RAGChunk(text=text, metadata={"document_id": "document.md"})
 
-        prompt = store._build_kg_extraction_prompt([chunk])
+        prompt = store._build_kg_extraction_prompt(chunk)
         assert "at most 5 entities and at most 5 relationships" in prompt
         assert f"at most {KG_MAX_ENTITIES_PER_CHUNK} entities" in prompt
         assert f"{KG_MAX_RELATIONSHIPS_PER_CHUNK} relationships" in prompt
@@ -888,7 +894,7 @@ class TestAddDocuments:
             kg_extraction_config={"mode": "free", "max_entities_per_chunk": 9, "max_relationships_per_chunk": 11},
         )
 
-        prompt = store._build_kg_extraction_prompt(self._make_chunks(1))
+        prompt = store._build_kg_extraction_prompt(self._make_chunks(1)[0])
 
         assert "at most 9 entities and at most 11 relationships" in prompt
 
@@ -988,7 +994,9 @@ class TestAddDocuments:
         assert completion_limits == [2048, 2048]
         assert not store.is_kg_extraction_degraded
 
-    def test_kg_pipeline_skips_a_chunk_with_a_malformed_response(self, mock_driver_cls, mock_embedding, neo4j_config):
+    def test_kg_pipeline_skips_a_chunk_with_a_malformed_response(
+        self, mock_driver_cls, mock_embedding, neo4j_config, caplog
+    ):
         """Malformed output is not retried; the affected chunk is skipped alone."""
         store = Neo4jGraphStore(
             mock_embedding,
@@ -997,13 +1005,14 @@ class TestAddDocuments:
             kg_extraction_config={"partial_failure_policy": "degrade", "max_skipped_chunks": 1},
         )
         request_sizes: list[int] = []
+        secret = "sensitive document content"
 
         async def run_pipeline(_, prompt, _completion_limit):
             payload = json.loads(prompt.rsplit("Input chunks:\n", maxsplit=1)[1])
             malformed_request = not request_sizes
             request_sizes.append(len(payload))
             if malformed_request:
-                return SimpleNamespace(content='{"chunks":')
+                return SimpleNamespace(content=f'{{"chunks": "{secret}')
             return SimpleNamespace(
                 content=json.dumps({"chunks": [{"chunk_id": payload[0]["chunk_id"], "nodes": [], "relationships": []}]})
             )
@@ -1012,6 +1021,35 @@ class TestAddDocuments:
             store._run_kg_pipeline(self._make_chunks(2), MagicMock(), perform_entity_resolution=False)
 
         assert request_sizes == [1, 1]
+        assert any(
+            "Invalid KG extraction response (collection=ai4rag_col, chunk_id=" in msg
+            and "error=_KGResponseFormatError" in msg
+            for msg in caplog.messages
+        )
+        assert secret not in caplog.text
+
+    def test_kg_pipeline_logs_error_category_without_response_before_raising(
+        self, mock_driver_cls, mock_embedding, neo4j_config, caplog
+    ):
+        store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
+        chunk = self._make_chunks(1)[0]
+        secret = "sensitive document content"
+        malformed = f'{{"chunks": "{secret}'
+
+        async def run_pipeline(_, _prompt, _completion_limit):
+            return SimpleNamespace(content=malformed)
+
+        with (
+            patch.object(_LLMAdapter, "ainvoke_with_completion_limit", run_pipeline),
+            pytest.raises(ValueError, match="not valid JSON"),
+        ):
+            store._run_kg_pipeline([chunk], MagicMock(), perform_entity_resolution=False)
+
+        assert (
+            f"Invalid KG extraction response (collection=ai4rag_col, chunk_id={chunk.chunk_id}, "
+            "error=_KGResponseFormatError)"
+        ) in caplog.messages
+        assert secret not in caplog.text
 
     @pytest.mark.parametrize(
         "content",
@@ -1093,32 +1131,60 @@ class TestAddDocuments:
         assert "found no entities in any of the 2 chunks" in caplog.text
         assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
 
-    def test_kg_pipeline_attributes_a_mismatched_chunk_id_to_the_only_chunk(
-        self, mock_driver_cls, mock_embedding, neo4j_config
+    @pytest.mark.parametrize("response_format", ["json_schema", "json_object"])
+    @pytest.mark.parametrize(
+        "entries",
+        [
+            [
+                {"chunk_id": "c0", "nodes": [], "relationships": []},
+                {"chunk_id": "c1", "nodes": [], "relationships": []},
+            ],
+            [
+                {"chunk_id": "c0", "nodes": [], "relationships": []},
+                {"chunk_id": "c0", "nodes": [], "relationships": []},
+            ],
+        ],
+    )
+    def test_kg_pipeline_rejects_extra_chunks(
+        self, mock_driver_cls, mock_embedding, neo4j_config, response_format, entries
     ):
-        """A mangled id cannot discard the extraction of a single-chunk request."""
-        store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
+        """Reject extra entries even when JSON object mode is used."""
+        store = Neo4jGraphStore(
+            mock_embedding,
+            neo4j_config,
+            collection_name="ai4rag_col",
+            kg_extraction_config={"response_format": response_format},
+        )
 
         async def run_pipeline(_, _prompt, _completion_limit):
-            return SimpleNamespace(
-                content=json.dumps(
-                    {
-                        "chunks": [
-                            {
-                                "chunk_id": "c0-truncated",
-                                "nodes": [{"id": "n1", "label": "Person", "properties": {"name": "Ada"}}],
-                                "relationships": [],
-                            }
-                        ]
-                    }
-                )
-            )
+            return SimpleNamespace(content=json.dumps({"chunks": entries}))
+
+        with (
+            patch.object(_LLMAdapter, "ainvoke_with_completion_limit", run_pipeline),
+            pytest.raises(ValueError, match="at most one chunk entry"),
+        ):
+            store._run_kg_pipeline(self._make_chunks(1), MagicMock(), perform_entity_resolution=False)
+
+    @pytest.mark.parametrize("returned_id", ["c0", "c1", None])
+    def test_kg_pipeline_attributes_valid_response_to_the_original_chunk(
+        self, mock_driver_cls, mock_embedding, neo4j_config, returned_id
+    ):
+        store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
+        chunk = self._make_chunks(1)[0]
+
+        async def run_pipeline(_, _prompt, _completion_limit):
+            entry = {
+                "nodes": [{"id": "n1", "label": "Person", "properties": {"name": "Ada"}}],
+                "relationships": [],
+            }
+            if returned_id is not None:
+                entry["chunk_id"] = returned_id
+            return SimpleNamespace(content=json.dumps({"chunks": [entry]}))
 
         with patch.object(_LLMAdapter, "ainvoke_with_completion_limit", run_pipeline):
-            graphs = store._run_kg_pipeline(self._make_chunks(1), MagicMock(), perform_entity_resolution=False)
+            graphs = store._run_kg_pipeline([chunk], MagicMock(), perform_entity_resolution=False)
 
-        assert len(graphs) == 1
-        assert graphs[0][0] == self._make_chunks(1)[0].chunk_id
+        assert graphs[0][0] == chunk.chunk_id
         assert [node.properties["name"] for node in graphs[0][1].nodes] == ["Ada"]
 
     def test_kg_pipeline_configures_the_strict_json_schema_response_mode(
@@ -1166,7 +1232,7 @@ class TestAddDocuments:
     ):
         store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
 
-        prompt = store._build_kg_extraction_prompt(self._make_chunks(1))
+        prompt = store._build_kg_extraction_prompt(self._make_chunks(1)[0])
 
         assert "Return only this JSON object" in prompt
         assert "Examples (format only" in prompt
@@ -1184,7 +1250,7 @@ class TestAddDocuments:
             },
         )
 
-        prompt = store._build_kg_extraction_prompt(self._make_chunks(1))
+        prompt = store._build_kg_extraction_prompt(self._make_chunks(1)[0])
 
         assert "Node labels: Software, Team" in prompt
         assert '"label":"Software"' in prompt
@@ -1196,7 +1262,7 @@ class TestAddDocuments:
     ):
         store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
 
-        prompt = store._build_kg_extraction_prompt(self._make_chunks(1))
+        prompt = store._build_kg_extraction_prompt(self._make_chunks(1)[0])
 
         assert 'read as "A TYPE B"' in prompt
         assert "PART_OF (A is a component of B)" in prompt
@@ -1624,6 +1690,39 @@ def _make_retriever_item(text, score=0.9, meta=None):
 
 @patch("ai4rag.rag.vector_store.neo4j.neo4j.GraphDatabase.driver")
 class TestSearchGraph:
+    def test_retriever_passes_graph_settings_to_both_routes(self, mock_driver_cls, mock_embedding, neo4j_config):
+        store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
+        retriever = Retriever(
+            store,
+            number_of_chunks=5,
+            search_mode="graph",
+            search_kwargs={"route_k": 12, "graph_semantic_weight": 0.7, "entity_pivot_limit": 0},
+        )
+        record = {"text": "graph evidence", "metadata": None, "score": 0.8}
+        with (
+            patch.object(store, "_search_vector_route", return_value=[]) as vector_route,
+            patch.object(store, "_execute_graph_query", return_value=[record]) as graph_query,
+        ):
+            results = retriever.retrieve("q")
+
+        assert [chunk.text for chunk in results] == ["graph evidence"]
+        assert vector_route.call_args.args[1] == 12
+        query, parameters = graph_query.call_args.args
+        assert parameters["top_k"] == 12
+        assert parameters["semantic_weight"] == 0.7
+        assert "[] AS rel_hits" in query
+
+    def test_none_route_count_uses_dynamic_default(self, mock_driver_cls, mock_embedding, neo4j_config):
+        store = Neo4jGraphStore(mock_embedding, neo4j_config, collection_name="ai4rag_col")
+        with (
+            patch.object(store, "_search_vector_route", return_value=[]) as vector_route,
+            patch.object(store, "_execute_graph_query", return_value=[]) as graph_query,
+        ):
+            store.search("q", k=8, route_k=None)
+
+        assert vector_route.call_args.args[1] == 16
+        assert graph_query.call_args.args[1]["top_k"] == 16
+
     def test_waits_for_vector_index_once_across_concurrent_searches(
         self, mock_driver_cls, mock_embedding, neo4j_config
     ):
@@ -2133,6 +2232,11 @@ class TestValidateNeo4jSearchParams:
 
     def test_graph_mode_valid_with_zero_hops(self):
         _validate_neo4j_search_params("graph", graph_hops=0)
+
+    @pytest.mark.parametrize("value", [0, -1, True, 2.5, "2"])
+    def test_invalid_route_k_raises(self, value):
+        with pytest.raises(ValueError, match="route_k"):
+            _validate_neo4j_search_params("graph", route_k=value)
 
     def test_graph_hops_nonzero_raises(self):
         with pytest.raises(ValueError, match="graph_hops"):

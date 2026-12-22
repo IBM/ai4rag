@@ -100,6 +100,6 @@ def _build_retrieval_payload(retrieval_params: dict[str, Any]) -> dict[str, Any]
             payload["ranker_alpha"] = retrieval_params.get(AI4RAGParamNames.RANKER_ALPHA)
     elif payload["search_mode"] == "graph":
         for key in Neo4jGraphRetrievalConfig.keys():
-            if key in retrieval_params:
+            if key in retrieval_params and retrieval_params[key] is not None:
                 payload[key] = retrieval_params[key]
     return payload

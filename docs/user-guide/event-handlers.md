@@ -151,6 +151,7 @@ For graph mode, `settings.retrieval` contains the effective
     "number_of_chunks": 5,
     "search_mode": "graph",
     "route_k": 12,
+    "graph_semantic_weight": 0.8,
     "include_entity_neighbors": True,
     "entity_neighbor_limit": 5,
     "entity_pivot_limit": 3,
@@ -159,9 +160,9 @@ For graph mode, `settings.retrieval` contains the effective
 }
 ```
 
-When `route_k` is unset, it is omitted and Neo4j computes `max(2 * k, 10)` from
-the requested chunk count. The other graph options include their effective
-defaults even when `graph_retrieval_config` was omitted from the experiment.
+When `route_k` is unset, it is omitted and Neo4j computes `max(2 * k, 10)` from the requested chunk count.
+Experiments normally select a route size from the search space. The other graph options
+include their effective settings, including defaults.
 
 `LocalEventHandler` writes the streamed payload to `pattern.json`, preserving the
 effective graph retrieval settings used during evaluation. These settings are also

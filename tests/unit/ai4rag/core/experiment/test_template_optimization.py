@@ -4,6 +4,7 @@
 # -----------------------------------------------------------------------------
 """Candidate templates retain their identity throughout experiment execution."""
 
+from types import MappingProxyType
 from unittest.mock import MagicMock
 
 import httpx
@@ -164,17 +165,227 @@ def test_failed_indexing_never_constructs_or_invokes_agent(mocker):
     experiment.event_handler.on_pattern_creation.assert_not_called()
 
 
-@pytest.mark.parametrize("config", [None, {"route_k": 4, "include_entity_neighbors": False}])
-def test_graph_execution_persists_effective_settings(mocker, config):
-    experiment = make_experiment(make_space("neo4j"), graph_retrieval_config=config)
+def test_graph_execution_persists_effective_settings(mocker):
+    experiment = make_experiment(make_space("neo4j"))
     _, _, retriever, query = mock_execution(mocker, experiment)
-    experiment.run_single_evaluation(experiment.search_space.combinations[0])
-    expected = Neo4jGraphRetrievalConfig.from_mapping(config or {}).to_search_kwargs()
+    candidate = {
+        **experiment.search_space.combinations[0],
+        "route_k": 20,
+        "graph_semantic_weight": 0.7,
+        "entity_pivot_limit": 5,
+        "include_entity_neighbors": False,
+        "entity_relationship_hops": 0,
+    }
+    experiment.run_single_evaluation(candidate)
+    expected = Neo4jGraphRetrievalConfig.from_mapping(
+        {
+            "route_k": candidate["route_k"],
+            "graph_semantic_weight": candidate["graph_semantic_weight"],
+            "entity_pivot_limit": candidate["entity_pivot_limit"],
+        }
+    ).to_search_kwargs()
     assert retriever.call_args.kwargs["search_kwargs"] == expected
     assert isinstance(query.call_args.kwargs["rag"], AgenticRAG)
     payload = experiment.event_handler.on_pattern_creation.call_args.kwargs["payload"]
     assert payload["template_id"] == "agentic_graph_rag"
     assert all(payload["settings"]["retrieval"][key] == value for key, value in expected.items())
+    assert payload["settings"]["retrieval"]["route_k"] == candidate["route_k"]
+    assert set(payload["settings"]["retrieval"]) == {"method", "number_of_chunks", "search_mode", *expected}
+    assert expected["include_entity_neighbors"] is True
+    assert expected["entity_relationship_hops"] == 1
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        None,
+        {"route_k": 4, "entity_pivot_limit": 0},
+        MappingProxyType({"route_k": 4, "entity_pivot_limit": 0}),
+        Neo4jGraphRetrievalConfig(route_k=4, entity_pivot_limit=0),
+    ],
+)
+def test_legacy_retrieval_config_is_deprecated(config):
+    with pytest.warns(DeprecationWarning, match="graph_retrieval_config"):
+        experiment = make_experiment(make_space("neo4j"), graph_retrieval_config=config)
+    if config is not None:
+        assert experiment._graph_retrieval_config.route_k == 4
+        assert experiment.search_space["entity_pivot_limit"].values == (0,)
+
+
+@pytest.mark.parametrize("provider", ["neo4j", "milvus_lite"])
+def test_pipeline_legacy_graph_arguments_are_accepted(provider, mocker):
+    extraction = {"mode": "constrained"}
+    retrieval = {"entity_pivot_limit": 3, "entity_relationship_hops": 2}
+    with pytest.warns(DeprecationWarning) as warnings:
+        experiment = make_experiment(
+            make_space(provider), kg_extraction_config=extraction, graph_retrieval_config=retrieval
+        )
+    assert len(warnings) == 2
+    if provider == "neo4j":
+        _, store_factory, retriever, _ = mock_execution(mocker, experiment)
+        experiment.run_single_evaluation(experiment.search_space.combinations[0])
+        assert store_factory.call_args.kwargs["kg_extraction_config"] == extraction
+        assert retriever.call_args.kwargs["search_kwargs"]["entity_pivot_limit"] == 3
+        assert retriever.call_args.kwargs["search_kwargs"]["entity_relationship_hops"] == 2
+    else:
+        assert experiment._graph_retrieval_config is None
+
+
+def test_legacy_retrieval_none_is_accepted_for_other_backends():
+    with pytest.warns(DeprecationWarning, match="graph_retrieval_config"):
+        experiment = make_experiment(make_space(), graph_retrieval_config=None)
+    assert experiment.graph_rag_config == {}
+
+
+def test_graph_rag_config_conflicts_with_legacy_retrieval_config():
+    with pytest.raises(TypeError, match="not both"):
+        make_experiment(make_space("neo4j"), graph_rag_config={}, graph_retrieval_config={})
+
+
+def test_graph_rag_extraction_config_reaches_index_and_pattern(mocker):
+    extraction = {"mode": "free", "max_entities_per_chunk": 3, "max_relationships_per_chunk": 4}
+    retrieval = {"entity_neighbor_limit": 2}
+    experiment = make_experiment(
+        make_space("neo4j"), graph_rag_config={"extraction": extraction, "retrieval": retrieval}
+    )
+    _, store_factory, retriever, _ = mock_execution(mocker, experiment)
+
+    experiment.run_single_evaluation(experiment.search_space.combinations[0])
+
+    assert store_factory.call_args.kwargs["kg_extraction_config"] == extraction
+    assert retriever.call_args.kwargs["search_kwargs"]["entity_neighbor_limit"] == 2
+    result = experiment.results.evaluations[0]
+    assert result.indexing_params["knowledge_graph"]["effective_extraction_config"]["mode"] == "free"
+    payload = experiment.event_handler.on_pattern_creation.call_args.kwargs["payload"]
+    assert payload["settings"]["graph_extraction"]["max_entities_per_chunk"] == 3
+
+
+@pytest.mark.parametrize("config", ["invalid", [], 1])
+def test_graph_rag_config_must_be_a_mapping(config):
+    with pytest.raises(TypeError, match="graph_rag_config must be a dictionary"):
+        make_experiment(make_space("neo4j"), graph_rag_config=config)
+
+
+def test_graph_rag_config_rejects_unknown_sections():
+    with pytest.raises(ValueError, match="Unsupported graph_rag_config options"):
+        make_experiment(make_space("neo4j"), graph_rag_config={"unknown": {}})
+
+
+@pytest.mark.parametrize(
+    "retrieval",
+    [
+        {
+            "route_k": 4,
+            "graph_semantic_weight": 0.9,
+            "entity_pivot_limit": 0,
+            "entity_relationship_hops": 2,
+        },
+        Neo4jGraphRetrievalConfig(
+            route_k=4, graph_semantic_weight=0.9, entity_pivot_limit=0, entity_relationship_hops=2
+        ),
+    ],
+)
+def test_graph_rag_retrieval_config_reaches_search_and_pattern(mocker, retrieval):
+    space = make_space("neo4j")
+    experiment = make_experiment(space, graph_rag_config={"retrieval": retrieval})
+    _, _, retriever, _ = mock_execution(mocker, experiment)
+
+    assert space["route_k"].values == (10, 20)
+    assert experiment.search_space["route_k"].values == (4,)
+    assert experiment.search_space["graph_semantic_weight"].values == (0.9,)
+    assert experiment.search_space["entity_pivot_limit"].values == (0,)
+    assert {candidate["number_of_chunks"] for candidate in experiment.search_space.combinations} == {3}
+    experiment.run_single_evaluation(experiment.search_space.combinations[0])
+
+    settings = retriever.call_args.kwargs["search_kwargs"]
+    assert settings["route_k"] == 4
+    assert settings["graph_semantic_weight"] == 0.9
+    assert settings["entity_pivot_limit"] == 0
+    assert settings["entity_relationship_hops"] == 2
+    payload = experiment.event_handler.on_pattern_creation.call_args.kwargs["payload"]["settings"]["retrieval"]
+    assert all(payload[key] == value for key, value in settings.items())
+    assert payload["route_k"] == 4
+
+
+def test_retrieval_config_leaves_unconfigured_dimensions_available():
+    space = make_space("neo4j")
+    experiment = make_experiment(space, graph_rag_config={"retrieval": {"entity_relationship_hops": 2}})
+
+    assert experiment.search_space["route_k"].values == (10, 20)
+    assert experiment.search_space["graph_semantic_weight"].values == (0.5, 0.7, 0.8)
+    assert experiment.search_space["entity_pivot_limit"].values == (3, 5)
+
+
+def test_explicit_search_dimensions_override_retrieval_config(mocker):
+    space = make_space("neo4j")
+    space["entity_pivot_limit"] = Parameter(name="entity_pivot_limit", values=(1, 2))
+    experiment = make_experiment(space, graph_rag_config={"retrieval": {"entity_pivot_limit": 0}})
+    _, _, retriever, _ = mock_execution(mocker, experiment)
+
+    assert {candidate["entity_pivot_limit"] for candidate in experiment.search_space.combinations} == {1, 2}
+    experiment.run_single_evaluation(experiment.search_space.combinations[0])
+    assert retriever.call_args.kwargs["search_kwargs"]["entity_pivot_limit"] == 1
+
+
+def test_retrieval_only_candidates_reuse_graph_index(mocker):
+    experiment = make_experiment(make_space("neo4j"), graph_rag_config={"retrieval": {"entity_neighbor_limit": 2}})
+    store, _, _, query = mock_execution(mocker, experiment)
+    candidate = experiment.search_space.combinations[0]
+
+    experiment.run_single_evaluation({**candidate, "graph_semantic_weight": 0.5})
+    experiment.run_single_evaluation({**candidate, "graph_semantic_weight": 0.7})
+
+    assert query.call_count == 2
+    assert store.add_documents.call_count == 1
+    assert len(experiment.results.evaluations) == 2
+
+
+@pytest.mark.parametrize("retrieval", [[], "invalid", 1])
+def test_graph_rag_retrieval_must_be_a_mapping_or_config(retrieval):
+    with pytest.raises(TypeError, match="graph_rag_config.retrieval"):
+        make_experiment(make_space("neo4j"), graph_rag_config={"retrieval": retrieval})
+
+
+@pytest.mark.parametrize("retrieval", [{"unknown": 1}, {"graph_semantic_weight": 1.5}, {"entity_pivot_limit": -1}])
+def test_graph_rag_retrieval_rejects_invalid_settings(retrieval):
+    with pytest.raises(ValueError):
+        make_experiment(make_space("neo4j"), graph_rag_config={"retrieval": retrieval})
+
+
+def test_retrieval_config_rejects_route_below_all_chunk_counts():
+    space = make_space("neo4j")
+    space["number_of_chunks"] = Parameter(name="number_of_chunks", values=(50,))
+    with pytest.raises(ValueError, match="greater than or equal to number_of_chunks"):
+        make_experiment(space, graph_rag_config={"retrieval": {"route_k": 10}})
+
+
+def test_graph_rag_config_validates_extraction():
+    with pytest.raises(TypeError, match="graph_rag_config.extraction must be a dictionary"):
+        make_experiment(make_space("neo4j"), graph_rag_config={"extraction": []})
+
+
+def test_graph_rag_config_is_specific_to_neo4j():
+    with pytest.raises(ValueError, match="only supported for Neo4j"):
+        make_experiment(make_space(), graph_rag_config={"extraction": {}})
+
+
+def test_legacy_extraction_config_is_deprecated():
+    extraction = {"response_format": "json_object"}
+    with pytest.warns(DeprecationWarning, match="graph_rag_config"):
+        experiment = make_experiment(make_space("neo4j"), kg_extraction_config=extraction)
+    assert experiment.graph_rag_config == {"extraction": extraction}
+    assert not hasattr(experiment, "kg_extraction_config")
+
+
+def test_legacy_empty_extraction_config_is_accepted_for_other_backends():
+    with pytest.warns(DeprecationWarning, match="graph_rag_config"):
+        experiment = make_experiment(make_space(), kg_extraction_config=None)
+    assert experiment.graph_rag_config == {}
+
+
+def test_graph_rag_config_conflicts_with_legacy_extraction_config():
+    with pytest.raises(TypeError, match="not both"):
+        make_experiment(make_space("neo4j"), graph_rag_config={}, kg_extraction_config={})
 
 
 def test_deferred_publication_uses_stored_template(mocker):

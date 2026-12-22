@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # -----------------------------------------------------------------------------
 import itertools
+from copy import copy
 from typing import Any, Callable, TypeAlias
 
 from ai4rag.search_space.src.default_search_space import (
@@ -220,6 +221,13 @@ def _rule_ranker_alpha_for_weighted_only(combination: dict) -> bool:
     return True
 
 
+def _rule_graph_route_covers_requested_chunks(combination: dict) -> bool:
+    """Each graph route must be able to supply the requested number of chunks."""
+    route_k = combination.get(AI4RAGParamNames.ROUTE_K)
+    number_of_chunks = combination.get(AI4RAGParamNames.NUMBER_OF_CHUNKS)
+    return route_k is None or number_of_chunks is None or route_k >= number_of_chunks
+
+
 class SearchSpace:
     """
     Class that represents a search space used hyperparameter optimization.
@@ -356,6 +364,7 @@ class AI4RAGSearchSpace(SearchSpace):
         _rule_chunk_size_bigger_than_chunk_overlap,
         _rule_adjust_window_to_retrieval_method,
         _rule_chunk_size_within_embedding_context_length,
+        _rule_graph_route_covers_requested_chunks,
     )
 
     _hybrid_rules = (
@@ -374,6 +383,7 @@ class AI4RAGSearchSpace(SearchSpace):
         default_search_space_parameters = get_default_ai4rag_search_space_parameters(vector_store_type)
         params = params or []
         self._validate_user_params(params)
+        self._user_provided_param_names = {param.name for param in params}
 
         params = self._overwrite_default_search_space_with_user_provided_parameters(
             params, default_search_space_parameters
@@ -382,7 +392,57 @@ class AI4RAGSearchSpace(SearchSpace):
         builtin_rules = self._base_rules + self._hybrid_rules
         _summed_rules = builtin_rules + rules if rules else builtin_rules
         super().__init__(params, _summed_rules)
+        self._expand_default_graph_routes()
         self.validate_vector_store_compatibility()
+
+    def __setitem__(self, key: str, item: Parameter) -> None:
+        super().__setitem__(key, item)
+        self._user_provided_param_names.add(item.name)
+        if item.name == AI4RAGParamNames.NUMBER_OF_CHUNKS:
+            self._expand_default_graph_routes()
+
+    def _expand_default_graph_routes(self) -> None:
+        if self.vector_store_type != "neo4j" or AI4RAGParamNames.ROUTE_K in self._user_provided_param_names:
+            return
+        default_route = next(
+            param
+            for param in get_default_ai4rag_search_space_parameters("neo4j")
+            if param.name == AI4RAGParamNames.ROUTE_K
+        )
+        route_values = set(default_route.values)
+        route_values.update(
+            max(count, route)
+            for count in self[AI4RAGParamNames.NUMBER_OF_CHUNKS].all_values()
+            if isinstance(count, int) and not isinstance(count, bool) and count > 0
+            for route in default_route.values
+        )
+        super().__setitem__(default_route.name, Parameter(name=default_route.name, values=tuple(sorted(route_values))))
+
+    def _with_overridden_defaults(self, overrides: dict[str, Any]) -> "AI4RAGSearchSpace":
+        """Fix default dimensions while retaining explicitly supplied parameters.
+
+        Parameters
+        ----------
+        overrides : dict[str, Any]
+            Parameter names and fixed values to apply to default dimensions.
+
+        Returns
+        -------
+        AI4RAGSearchSpace
+            A copy when defaults change, otherwise this search space.
+        """
+        overrides = {key: value for key, value in overrides.items() if key not in self._user_provided_param_names}
+        if not overrides:
+            return self
+        result = copy(self)
+        result.params = list(self.params)
+        result._search_space = dict(self._search_space)  # pylint: disable=protected-access
+        result._user_provided_param_names = set(self._user_provided_param_names)  # pylint: disable=protected-access
+        for name, value in overrides.items():
+            super(AI4RAGSearchSpace, result).__setitem__(name, Parameter(name=name, values=(value,)))
+        result._user_provided_param_names.update(overrides)  # pylint: disable=protected-access
+        result.validate_vector_store_compatibility()
+        return result
 
     def validate_vector_store_compatibility(self) -> None:
         """Validate templates and retrieval modes for this search space's backend."""
@@ -401,6 +461,35 @@ class AI4RAGSearchSpace(SearchSpace):
         allowed_modes = {"graph"} if provider == "neo4j" else {"vector", "hybrid"}
         if not set(modes) <= allowed_modes:
             raise SearchSpaceValueError(f"Backend {provider!r} requires search modes {sorted(allowed_modes)}.")
+
+        graph_param_names = (
+            AI4RAGParamNames.ROUTE_K,
+            AI4RAGParamNames.GRAPH_SEMANTIC_WEIGHT,
+            AI4RAGParamNames.ENTITY_PIVOT_LIMIT,
+        )
+        if provider != "neo4j" and any(name in self._search_space for name in graph_param_names):
+            raise SearchSpaceValueError(f"Graph retrieval parameters are only supported by Neo4j: {graph_param_names}")
+        if provider == "neo4j":
+            route_k = self[AI4RAGParamNames.ROUTE_K].all_values()
+            if any(not isinstance(value, int) or isinstance(value, bool) or value < 1 for value in route_k):
+                raise SearchSpaceValueError("route_k values must be positive integers.")
+            chunk_counts = self[AI4RAGParamNames.NUMBER_OF_CHUNKS].all_values()
+            if (
+                route_k
+                and chunk_counts
+                and all(isinstance(count, int) and not isinstance(count, bool) for count in chunk_counts)
+                and max(route_k) < min(chunk_counts)
+            ):
+                raise SearchSpaceValueError("At least one route_k must be greater than or equal to number_of_chunks.")
+            graph_semantic_weight = self[AI4RAGParamNames.GRAPH_SEMANTIC_WEIGHT].all_values()
+            if any(
+                not isinstance(value, (int, float)) or isinstance(value, bool) or not 0 <= value <= 1
+                for value in graph_semantic_weight
+            ):
+                raise SearchSpaceValueError("graph_semantic_weight values must be between 0 and 1, inclusive.")
+            entity_pivot_limit = self[AI4RAGParamNames.ENTITY_PIVOT_LIMIT].all_values()
+            if any(not isinstance(value, int) or isinstance(value, bool) or value < 0 for value in entity_pivot_limit):
+                raise SearchSpaceValueError("entity_pivot_limit values must be non-negative integers.")
 
     @staticmethod
     def _validate_user_params(params: list[Parameter]) -> None:

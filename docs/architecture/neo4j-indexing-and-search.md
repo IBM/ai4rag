@@ -94,7 +94,8 @@ For custom Cypher that previously followed `NEXT_CHUNK` relationships, use
 
 The Neo4j default search space fixes chunk size at `1024`, explores overlap `0` and `64`, and fixes the mode to `graph`.
 The chunking rules require a positive overlap for `recursive` and zero overlap for `hybrid`, leaving two valid indexing configurations: `recursive/1024/64` and `hybrid/1024/0`.
-Each can use `number_of_chunks` of `3`, `5`, or `10`, for six combinations per foundation-model/embedding-model pair.
+Each can use `number_of_chunks` of `3`, `5`, or `10` and twelve combinations of graph retrieval settings,
+for 72 combinations per foundation-model/embedding-model pair.
 Multiple model choices multiply that total.
 Retrieval-only changes can reuse a completed collection; changing the chunking configuration requires new chunk embeddings and KG extraction.
 The optimizer's `max_evals` caps how many combinations are actually evaluated.
@@ -102,9 +103,18 @@ Callers can override `chunking_methods`, `chunk_sizes`, and `chunk_overlaps` whe
 
 ### Knowledge-graph extraction
 
+For experiments, pass extraction settings in `graph_rag_config={"extraction": {...}}`.
+For direct `Neo4jGraphStore` use, pass the same settings as `kg_extraction_config={...}`.
+The descriptions below use `kg_extraction_config` as shorthand for this extraction mapping.
+The experiment's former `kg_extraction_config` and `graph_retrieval_config` arguments remain available as
+deprecated aliases. They may be used together, but not with `graph_rag_config`, which is supported only
+with the Neo4j provider. Other providers continue to ignore the legacy graph settings.
+
 `add_documents()` runs per-chunk KG extraction on non-empty chunk text when a foundation model was supplied at store construction or as `model=` to `add_documents()`.
-Each request sends one canonical chunk. The request uses a short chunk alias (`c0`),
-and ai4rag associates the first returned entry with the original chunk ID. The
+Each request sends one canonical chunk using the short alias `c0`. The schema
+permits at most one returned chunk entry, and the parser enforces this limit even
+in JSON object mode. The entry is associated with the requested chunk regardless
+of its returned ID. The
 parser can recover a valid JSON object from a response wrapped in a fence or
 preamble. A valid `{"chunks": []}` response or an entry with empty `nodes` and
 `relationships` lists represents a chunk with no entities. Invalid JSON and
@@ -117,7 +127,7 @@ properties. For endpoints that support JSON object mode only, pass
 `kg_extraction_config={"response_format": "json_object"}`. This mode relies on
 the prompt and local validation for the graph structure.
 
-The default concurrency is four. Set `kg_extraction_config.max_concurrent` on
+The default concurrency is four. Set `max_concurrent` in the extraction mapping on
 `Neo4jGraphStore` or `AI4RAGExperiment`, or pass `kg_max_concurrent` to
 `add_documents()` for one call. A chunk holds its slot through retries and backoff.
 Rate limits, transient server errors, and transport failures use exponential
@@ -175,8 +185,8 @@ collection-scoped merge key.
 Both modes accept `kg_extraction_config.max_completion_tokens`, a positive integer
 defaulting to `2048`. It caps each entity-extraction response independently of the
 model's answer-generation limit and does not mutate the model's general parameters.
-For example, pass `kg_extraction_config={"mode": "constrained", "max_completion_tokens": 8192}`
-to `AI4RAGExperiment` or `Neo4jGraphStore` for a larger extraction response.
+For example, pass `graph_rag_config={"extraction": {"mode": "constrained", "max_completion_tokens": 8192}}`
+to `AI4RAGExperiment` for a larger extraction response.
 
 The extractor keeps the graph in memory until extraction completes. The graph
 writer then batches entity and relationship writes and connects each entity to
@@ -213,7 +223,8 @@ Graph retrieval controls are published in `settings.retrieval`.
 The `agentic_graph_rag` template calls `Retriever.retrieve(question)`, which passes
 `k`, graph mode, and graph options to `Neo4jGraphStore.search()`. The store computes
 one query embedding and shares it across both concurrent routes.
-By default, each requests `route_k = max(2 * k, 10)` candidates; fused output is trimmed to `k`.
+When `route_k` is not specified, each requests `max(2 * k, 10)` candidates; fused output is trimmed to `k`.
+Experiments normally select `route_k` from the search space.
 
 | Route | Implementation | Returned evidence |
 | --- | --- | --- |
@@ -236,7 +247,8 @@ Relationship pivots are ranked by their degree within the collection before the 
 Relationship-linked chunks are ranked by their own cosine similarity, then by the number of distinct related entities reached from those pivots and the shortest hop count, before the relationship-neighbor limit is applied.
 
 The local route independently rescores every selected chunk, including neighbors reached from multiple seeds.
-Its score is `0.8 * cosine_similarity + 0.2 * graph_strength / (1 + graph_strength)`.
+Its score is `w * cosine_similarity + (1 - w) * graph_strength / (1 + graph_strength)`,
+where `w` is `graph_semantic_weight` (default `0.8` for direct searches).
 Graph strength sums shared-entity counts and distinct related-entity counts discounted by hop length.
 Candidates sort by this score, then graph strength, then their stable canonical chunk ID—not Neo4j `elementId`.
 This is a lightweight bi-encoder rescore, not a cross-encoder judgment.
@@ -254,6 +266,7 @@ Hybrid settings (`ranker_strategy`, `ranker_k`, and `ranker_alpha`) do not apply
 | --- | --- | --- |
 | `number_of_chunks` / `k` | search-space value / caller input | Final count after route fusion. |
 | `route_k` | `max(2 * k, 10)` | Candidate count per route; can be overridden in `search()`. |
+| `graph_semantic_weight` | `0.8` | Weight from `0` to `1` for semantic similarity in local-route scoring; the remaining weight is assigned to graph support. |
 | `include_entity_neighbors` | `True` | Enables expansion through a shared entity. |
 | `entity_neighbor_limit` | `5` | Maximum entity-linked chunks kept per seed after relevance ranking. |
 | `entity_pivot_limit` | `3` | Highest-degree entity pivots used for relationship traversal; zero disables it. |
@@ -284,6 +297,7 @@ results = vector_store.search(
     query=question,
     k=5,
     search_mode="graph",
+    graph_semantic_weight=0.7,
     include_entity_neighbors=True,
     entity_neighbor_limit=5,
     entity_pivot_limit=5,
@@ -293,8 +307,22 @@ results = vector_store.search(
 )
 ```
 
-Experiments pass these options through `graph_retrieval_config`.
-A standalone `Retriever` accepts them in `search_kwargs`.
+Experiments accept graph controls alongside extraction settings:
+
+```python
+graph_rag_config = {
+    "extraction": {"response_format": "json_object"},
+    "retrieval": {"entity_relationship_hops": 2, "entity_neighbor_limit": 5},
+}
+```
+
+Pass this mapping to `AI4RAGExperiment`. Retrieval settings are resolved when the experiment is created.
+Move settings from the deprecated `graph_retrieval_config` argument into this `retrieval` mapping.
+Experiments optimize `route_k`, `graph_semantic_weight`, and `entity_pivot_limit` through the search
+space. Supplying one of them in `retrieval` fixes its default search dimension; an explicitly provided
+search-space parameter takes precedence. A
+`Neo4jGraphRetrievalConfig` object can be used instead of a retrieval mapping; its field values are treated
+as explicitly supplied. A standalone `Retriever` accepts these controls in `search_kwargs`.
 
 ## Collection cleanup and operational implications
 
@@ -313,5 +341,7 @@ Search still returns direct vector evidence when graph extraction yields no usef
 Relationship expansion runs as one Cypher query inside the Neo4j server, so its working set competes with the server heap.
 The query aggregates over distinct related entities, reducing the memory needed to rank chunks reachable through multiple paths.
 If Neo4j still reports an out-of-heap error (`TransientError.General.OutOfMemoryError`, `51N36`), the store raises `Neo4jMemoryError` immediately instead of letting the driver retry the query.
-Lower `entity_relationship_hops`, `entity_pivot_limit`, or `relationship_neighbor_limit` to shrink the expansion, or raise the Neo4j heap.
+For experiments, lower `entity_pivot_limit` in the search space, lower `entity_relationship_hops` or
+`relationship_neighbor_limit` in `graph_rag_config["retrieval"]`, or raise the Neo4j heap.
+Direct store searches can also lower these controls.
 `Neo4jConfig.max_transaction_retry_time` (env `NEO4J_MAX_TRANSACTION_RETRY_TIME`, default 30 seconds) sets the driver's retry budget for managed transactions, such as graph writes.

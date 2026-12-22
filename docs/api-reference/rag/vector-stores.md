@@ -82,11 +82,14 @@ per-chunk KG extractor, and `search()` only accepts `search_mode="graph"`. See
 [Neo4j Indexing and Graph Search](../../architecture/neo4j-indexing-and-search.md)
 for the full indexing/retrieval flow.
 
-Pass `kg_extraction_config` to `Neo4jGraphStore` or `AI4RAGExperiment`. Each
+Pass `kg_extraction_config` to `Neo4jGraphStore`, or pass
+`graph_rag_config={"extraction": {...}}` to `AI4RAGExperiment`. Each
 request carries one chunk and uses `max_completion_tokens` (default `2048`) as
 its extraction-specific completion limit in both extraction modes. Set
 `max_concurrent` (default `4`) on the config or pass `kg_max_concurrent` to
 `add_documents()` for a single call.
+
+Experiments also accept retrieval settings under `graph_rag_config["retrieval"]`.
 
 `response_format` defaults to strict `json_schema`. Set it to `json_object`
 for endpoints that support JSON object mode only. In constrained mode,

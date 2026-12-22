@@ -55,6 +55,7 @@ from ai4rag.rag.vector_store.utils import (
     materialize_ca_cert,
     resolve_embedding_dimension,
 )
+from ai4rag.utils.constants import AI4RAGParamNames
 
 __all__ = ["Neo4jGraphRetrievalConfig", "Neo4jGraphStore", "Neo4jMemoryError"]
 
@@ -86,18 +87,6 @@ def _suppress_neo4j_graphrag_info_logs() -> Iterator[None]:
 
 
 _CUSTOM_CA_URI_SCHEMES = {"neo4j+s": "neo4j", "bolt+s": "bolt"}
-
-
-def _kg_prompt_chunk_id(index: int) -> str:
-    """Return the short chunk id the prompt sends for the chunk at *index*.
-
-    Extraction sends one chunk per request. Asking the model to copy a
-    64-character SHA-256 id makes an occasional transcription error enough to
-    discard an otherwise good extraction, so the prompt carries a two-character
-    alias; because there is only one chunk in the request, the parser attributes
-    the returned entry to it without comparing ids.
-    """
-    return f"c{index}"
 
 
 class _KGResponseFormatError(ValueError):
@@ -160,6 +149,7 @@ class Neo4jGraphRetrievalConfig:
     """Controls graph expansion during `Neo4jGraphStore` retrieval."""
 
     route_k: int | None = None
+    graph_semantic_weight: float = 0.8
     include_entity_neighbors: bool = True
     entity_neighbor_limit: int = 5
     entity_pivot_limit: int = 3
@@ -173,8 +163,16 @@ class Neo4jGraphRetrievalConfig:
             raise ValueError(f"route_k must be a positive integer or None, got {self.route_k!r}.")
         if not isinstance(self.include_entity_neighbors, bool):
             raise TypeError("include_entity_neighbors must be a boolean.")
+        if (
+            not isinstance(self.graph_semantic_weight, (int, float))
+            or isinstance(self.graph_semantic_weight, bool)
+            or not 0 <= self.graph_semantic_weight <= 1
+        ):
+            raise ValueError(
+                f"graph_semantic_weight must be a number between 0 and 1, got {self.graph_semantic_weight!r}."
+            )
         for name, value in self.to_search_kwargs().items():
-            if name in {"route_k", "include_entity_neighbors"}:
+            if name in {"route_k", "include_entity_neighbors", "graph_semantic_weight"}:
                 continue
             if not isinstance(value, int) or isinstance(value, bool) or value < 0:
                 raise ValueError(f"{name} must be a non-negative integer, got {value!r}.")
@@ -192,7 +190,7 @@ class Neo4jGraphRetrievalConfig:
         """Return keyword names accepted by :meth:`to_search_kwargs`."""
         return tuple(item.name for item in fields(cls))
 
-    def to_search_kwargs(self) -> dict[str, int | bool]:
+    def to_search_kwargs(self) -> dict[str, int | bool | float]:
         """Return the configuration in :meth:`Neo4jGraphStore.search` keyword form."""
         return {name: value for name, value in asdict(self).items() if value is not None}
 
@@ -529,7 +527,7 @@ class Neo4jGraphStore(BaseVectorStore):
                     if rate_limit_breaker.is_set():
                         raise _abort_error()
                     return await llm.ainvoke_with_completion_limit(
-                        self._build_kg_extraction_prompt([chunk]), self._kg_extraction_config["max_completion_tokens"]
+                        self._build_kg_extraction_prompt(chunk), self._kg_extraction_config["max_completion_tokens"]
                     )
 
             async def _process_chunk(chunk: AI4RAGChunk) -> None:
@@ -538,7 +536,16 @@ class Neo4jGraphStore(BaseVectorStore):
                 try:
                     response = await _request(chunk)
                     await _record_success()
-                    graph = self._parse_kg_extraction_response(response.content)
+                    try:
+                        graph = self._parse_kg_extraction_response(response.content)
+                    except _KGResponseFormatError as exc:
+                        logger.warning(
+                            "Invalid KG extraction response (collection=%s, chunk_id=%s, error=%s)",
+                            self._collection_name,
+                            chunk.chunk_id,
+                            type(exc).__name__,
+                        )
+                        raise
                     if graph is None:
                         logger.info(
                             "KG extraction found no entities for the requested chunk (collection=%s, chunk_id=%s).",
@@ -672,7 +679,7 @@ class Neo4jGraphStore(BaseVectorStore):
 
         return graphs
 
-    def _build_kg_extraction_prompt(self, chunks: list[AI4RAGChunk]) -> str:
+    def _build_kg_extraction_prompt(self, chunk: AI4RAGChunk) -> str:
         """Build the strict, provenance-preserving extraction request."""
         node_labels: tuple[str, ...] = ()
         relationship_types: tuple[str, ...] = ()
@@ -686,7 +693,7 @@ class Neo4jGraphStore(BaseVectorStore):
             schema = "Choose concise node labels and relationship types supported by the text."
             max_entities = self._kg_extraction_config["max_entities_per_chunk"]
             max_relationships = self._kg_extraction_config["max_relationships_per_chunk"]
-        payload = [{"chunk_id": _kg_prompt_chunk_id(index), "text": chunk.text} for index, chunk in enumerate(chunks)]
+        payload = [{"chunk_id": "c0", "text": chunk.text}]
         # Keep examples inside the configured taxonomy.
         if node_labels:
             ordered_labels = [label for label in ("Person", "Product") if label in node_labels]
@@ -707,6 +714,7 @@ class Neo4jGraphStore(BaseVectorStore):
             + '"end_node_id":"local ID","type":"RELATIONSHIP"}]}]}\n'
             + "Return exactly one entry per input chunk_id: copy each id verbatim, never invent or repeat one, "
             + "and use empty nodes/relationships arrays for chunks without entities.\n"
+            + "Do not split the input into multiple chunk entries, even if it contains several documents.\n"
             + "Examples (format only; do not copy their facts or IDs):\n"
             + 'Input: [{"chunk_id":"example-relationship","text":"Ada created Atlas."}]\n'
             + 'Output: {"chunks":[{"chunk_id":"example-relationship","nodes":['
@@ -748,6 +756,8 @@ class Neo4jGraphStore(BaseVectorStore):
 
         if not entries:
             return None
+        if len(entries) != 1:
+            raise _KGResponseFormatError("KG extraction response must contain at most one chunk entry.")
         entry = entries[0]
         if not isinstance(entry, dict):
             raise _KGResponseFormatError("KG extraction chunk entry must be an object.")
@@ -841,6 +851,11 @@ class Neo4jGraphStore(BaseVectorStore):
         **kwargs : Any
             Graph-mode parameters:
 
+            - ``route_k`` (int, optional) — seed count for each retrieval
+              route; defaults to ``max(2 * k, 10)``.
+            - ``graph_semantic_weight`` (float, default 0.8) — weight given to
+              query similarity when ranking local-route candidates; the
+              remaining weight is given to graph support.
             - ``include_entity_neighbors`` (bool, default True) — expand via ``__Entity__``.
             - ``entity_neighbor_limit`` (int, default 5) — max entity-linked neighbors per seed.
             - ``entity_pivot_limit`` (int, default 3) — max entity pivots for relationship traversal.
@@ -871,7 +886,9 @@ class Neo4jGraphStore(BaseVectorStore):
         Both routes search the same query, so the query is embedded once and the
         resulting vector is shared instead of being recomputed per route.
         """
-        route_k = kwargs.get("route_k", max(k * 2, 10))
+        route_k = kwargs.get("route_k")
+        if route_k is None:
+            route_k = max(k * 2, 10)
         query_vector = self.embedding_model.embed_query(query)
         with ThreadPoolExecutor(max_workers=2) as executor:
             vector_future = executor.submit(self._search_vector_route, query_vector, route_k)
@@ -939,6 +956,7 @@ class Neo4jGraphStore(BaseVectorStore):
         )
         parameters = {
             "query_vector": query_vector,
+            "semantic_weight": kwargs.get(AI4RAGParamNames.GRAPH_SEMANTIC_WEIGHT, 0.8),
             "top_k": k,
             "effective_search_ratio": 1,
             "vector_index_name": _collection_vector_index_name(self._collection_name),
@@ -952,7 +970,7 @@ class Neo4jGraphStore(BaseVectorStore):
             logger.error(
                 "Neo4j ran out of heap while expanding the knowledge graph for collection=%r "
                 "(entity_relationship_hops=%d, entity_pivot_limit=%d, relationship_neighbor_limit=%d). "
-                "Reduce graph_retrieval_config entity_relationship_hops, or raise the Neo4j heap. "
+                "Reduce entity_pivot_limit or entity_relationship_hops, or raise the Neo4j heap. "
                 "Failing the pattern now instead of retrying a deterministic failure.",
                 self._collection_name,
                 entity_relationship_hops,
@@ -961,7 +979,7 @@ class Neo4jGraphStore(BaseVectorStore):
             )
             raise Neo4jMemoryError(
                 f"Neo4j heap exhausted during graph expansion for collection {self._collection_name!r}. "
-                "Lower graph_retrieval_config.entity_relationship_hops or increase the Neo4j heap."
+                "Lower entity_pivot_limit or entity_relationship_hops, or increase the Neo4j heap."
             ) from exc
 
         return [
